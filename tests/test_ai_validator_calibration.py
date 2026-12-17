@@ -1,15 +1,17 @@
 """
 ai_validator.py must apply the saved isotonic calibrator to every
 predict_proba() call (get_ml_confidence is the one place "confidence %"
-is computed), and must keep loading an older, pre-calibration pickle (a
-bare classifier, no {"model","calibrator"} bundle) without crashing --
-just uncalibrated until the next retrain replaces it.
+is computed). A bare pre-bundle classifier still loads uncalibrated IF
+its feature schema matches the live one; a schema-mismatched bundle or
+classifier is refused (Phase 1 chunk 2 schema guard, tested in
+tests/test_labels_cv.py).
 """
 
 import joblib
 import pytest
 
 from ai_validator import AIValidator
+from features import FEATURE_COLUMNS, FEATURE_SCHEMA_VERSION
 from trend_engine import TrendSignal
 
 
@@ -22,6 +24,8 @@ def _signal():
 
 class _FakeModel:
     """Stands in for the XGBClassifier -- fixed raw score, no real fitting."""
+    feature_names_in_ = FEATURE_COLUMNS
+
     def predict_proba(self, features):
         return [[0.4, 0.6]]  # raw score 0.6 for class 1
 
@@ -58,7 +62,9 @@ def test_get_ml_confidence_falls_back_to_raw_score_without_a_calibrator():
 
 def test_loading_a_new_bundle_pickle_extracts_model_and_calibrator(tmp_path, monkeypatch):
     bundle_path = tmp_path / "ml_validator_model_US_day.pkl"
-    joblib.dump({"model": _FakeModel(), "calibrator": _FakeCalibrator(shift=0.1)}, bundle_path)
+    joblib.dump({"model": _FakeModel(), "calibrator": _FakeCalibrator(shift=0.1),
+                 "feature_columns": FEATURE_COLUMNS,
+                 "schema_version": FEATURE_SCHEMA_VERSION}, bundle_path)
 
     v = AIValidator.__new__(AIValidator)
     monkeypatch.setattr(v, "_get_model_path", lambda mode: str(bundle_path))
@@ -69,8 +75,9 @@ def test_loading_a_new_bundle_pickle_extracts_model_and_calibrator(tmp_path, mon
 
 
 def test_loading_an_old_bare_classifier_pickle_is_uncalibrated_not_broken(tmp_path, monkeypatch, caplog):
-    """Pre-calibration pickles (just the classifier, no bundle) must keep
-    working -- uncalibrated -- rather than crash on the day this ships."""
+    """A bare classifier whose schema matches live keeps working --
+    uncalibrated -- rather than crash. (A mismatched one is refused:
+    see tests/test_labels_cv.py.)"""
     old_pickle_path = tmp_path / "ml_validator_model_US_day.pkl"
     joblib.dump(_FakeModel(), old_pickle_path)
 

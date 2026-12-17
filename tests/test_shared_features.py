@@ -5,7 +5,7 @@ Pins the identities that used to be broken:
 - training row == live feature vector on the same bars (parity),
 - VWAP resets each session (incl. across a DST boundary),
 - research RTH filter is New-York session time in both EST and EDT,
-- sentiment is a pinned deprecated placeholder on every path,
+- sentiment is dropped from the schema (v2, chunk 2) on every path,
 - golden values for RSI/MACD/ATR/ADX so definition drift is loud.
 """
 
@@ -16,7 +16,7 @@ import pytest
 from config import config
 from features import (
     FEATURE_COLUMNS,
-    SENTIMENT_PLACEHOLDER,
+    FEATURE_SCHEMA_VERSION,
     build_features,
     latest_features,
     session_vwap,
@@ -79,7 +79,7 @@ def test_latest_features_is_last_build_row():
         assert latest[col] == float(row[col])
 
 
-def test_ai_validator_feeds_shared_vector_and_pins_sentiment():
+def test_ai_validator_feeds_shared_vector_without_sentiment():
     from ai_validator import AIValidator
     from trend_engine import TrendSignal
 
@@ -105,24 +105,24 @@ def test_ai_validator_feeds_shared_vector_and_pins_sentiment():
         macd_signal="bullish", atr=1.0, vwap_signal="above",
         overall_trend=0.5, current_price=100.0, ml_features=dict(ml),
     )
-    # A loud live sentiment must NOT reach the model: it was trained
-    # with sentiment constant, so the feature is pinned (features.py).
+    # A loud live sentiment must NOT reach the model: sentiment left
+    # the feature schema in v2 (it was constant in training).
     prob = validator.get_ml_confidence(signal, sentiment_score=0.9, mode="day")
     assert prob == pytest.approx(0.6)
     fed = captured["X"].iloc[0]
-    assert fed["sentiment_score"] == SENTIMENT_PLACEHOLDER
+    assert "sentiment_score" not in captured["X"].columns
+    assert list(captured["X"].columns) == FEATURE_COLUMNS
     for col in FEATURE_COLUMNS:
-        if col != "sentiment_score":
-            assert fed[col] == ml[col]
+        assert fed[col] == ml[col]
 
 
-def test_sentiment_pinned_in_training_features():
+def test_sentiment_dropped_from_training_features():
     built = build_features(_fixture())
-    assert (built["sentiment_score"] == SENTIMENT_PLACEHOLDER).all()
+    assert "sentiment_score" not in built.columns
+    assert FEATURE_SCHEMA_VERSION == 2
     assert FEATURE_COLUMNS == [
         'rsi', 'rsi_slope', 'macd_signal', 'ema_signal', 'vwap_signal',
-        'sentiment_score', 'adx', 'atr_pct', 'volume_ratio',
-        'bb_position', 'price_vs_sma50',
+        'adx', 'atr_pct', 'volume_ratio', 'bb_position', 'price_vs_sma50',
     ]
 
 

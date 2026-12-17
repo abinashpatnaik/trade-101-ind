@@ -79,6 +79,23 @@ class UniverseConfig:
 @dataclass
 class RiskConfig:
     """Position-level and portfolio-level risk controls."""
+
+    def dynamic_stop_pct(self, price: float, atr: float) -> float:
+        """Stop distance (fraction of price) a BUY at *price* will get.
+
+        THE single definition of the ATR-dynamic hard stop: 2xATR as a
+        fraction of price, floored at stop_loss_pct, capped at 5%.
+        decision_engine prices the live stop (and sizes the risk cap)
+        with this, and labels.py uses it as the triple-barrier lower
+        barrier, so the model is trained on the stop the trade will
+        actually have. Moved here from decision_engine 2026-12-17
+        (Phase 1 chunk 2) so training can share it without importing
+        the decision engine.
+        """
+        if price <= 0:
+            return self.stop_loss_pct
+        atr_pct = (atr * 2.0) / price if atr > 0 else self.stop_loss_pct
+        return max(self.stop_loss_pct, min(0.05, atr_pct))
     # Fraction of NAV a single position may deploy (before leverage). Env
     # MAX_POSITION_SIZE_PCT so order size tunes without a code change; combined
     # with `leverage` the max notional is NAV x this x leverage.

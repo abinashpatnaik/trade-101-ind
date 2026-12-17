@@ -29,11 +29,13 @@ live computed the "same" 11 features differently:
   already agreed; kept as they were.
 - sentiment_score: constant 0.0 in training, real news sentiment live.
   A model trained on a constant feature never splits on it, so the live
-  value was pure noise input. It is now DEPRECATED: pinned to 0.0 on
-  every path (see SENTIMENT_PLACEHOLDER) so the deployed model's input
-  shape is unchanged, and dropped for real at the next retrain
-  (Phase 1 chunk 2). Sentiment still feeds decision_engine's combined
-  score separately -- only the ML feature is pinned.
+  value was pure noise input. Chunk 1 pinned it to 0.0 on every path;
+  chunk 2 (2026-12-17) DROPPED it: the vector is 10 features and
+  FEATURE_SCHEMA_VERSION bumped to 2. A bundle trained on the old
+  11-feature schema is refused at load (ai_validator) rather than
+  silently misaligned -- under FAIL_CLOSED_ENTRIES that blocks new
+  entries until the retrain publishes a v2 bundle. Sentiment still
+  feeds decision_engine's combined score separately.
 
 Warm-up / NaN policy: Wilder indicators are NaN until `period`
 observations exist (training dropna()s those rows; live requires enough
@@ -48,17 +50,21 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-#: The 11 ML features, in model-input order. sentiment_score is a
-#: deprecated constant placeholder (see module docstring) kept only so
-#: the currently deployed model keeps its expected input shape.
+#: The 10 ML features, in model-input order (schema v2: sentiment_score
+#: dropped 2026-12-17, see module docstring).
 FEATURE_COLUMNS = [
     'rsi', 'rsi_slope', 'macd_signal', 'ema_signal', 'vwap_signal',
-    'sentiment_score', 'adx', 'atr_pct', 'volume_ratio', 'bb_position',
-    'price_vs_sma50',
+    'adx', 'atr_pct', 'volume_ratio', 'bb_position', 'price_vs_sma50',
 ]
 
-#: Pinned value of the deprecated sentiment feature on every path.
-SENTIMENT_PLACEHOLDER = 0.0
+#: Feature-schema version stamped into every model bundle
+#: (ml_trainer / continuous_learning) and checked at load
+#: (ai_validator). Bump on ANY change to FEATURE_COLUMNS or to a
+#: feature definition that changes served values: a mismatched bundle
+#: must fail closed, never serve misaligned inputs.
+#:   v1: 11 features incl. constant sentiment_score placeholder.
+#:   v2: 10 features, sentiment dropped (Phase 1 chunk 2).
+FEATURE_SCHEMA_VERSION = 2
 
 RSI_PERIOD = 14
 EMA_SHORT = 9
@@ -194,9 +200,6 @@ def build_features(df: pd.DataFrame,
 
     df['vwap'] = session_vwap(df, session_tz)
     df['vwap_signal'] = _sign(close - df['vwap'])
-
-    # Deprecated constant placeholder -- see module docstring.
-    df['sentiment_score'] = SENTIMENT_PLACEHOLDER
 
     df['adx'] = adx(high, low, close, ADX_PERIOD).fillna(0.0)
     df['atr'] = atr(high, low, close, ATR_PERIOD)

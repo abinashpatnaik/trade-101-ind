@@ -5,13 +5,21 @@ Handles the online learning aspect of the ML Validator.
 Logs daily features and periodically
 retrains the XGBoost model so it learns from new market regimes.
 
-This is specifically the SWING model's continuous learner: the target is a
-5-trading-day-ahead daily-bar return > 1%, matching ml_trainer.py's own
-swing params (future_periods=5, target_return=0.01) exactly. It must save
-to (and the logged features must come from) the swing side — this used to
-write to a bare ``ml_validator_model_{MARKET}.pkl`` that ai_validator.py
-never loads (it only loads the ``_day``/``_swing`` suffixed files), so every
-EOD retrain here silently had zero effect on live trading.
+This is specifically the SWING model's continuous learner: the target is
+the swing triple-barrier outcome over 5 daily bars (labels.py), matching
+ml_trainer.py's swing label exactly. It must save to (and the logged
+features must come from) the swing side — this used to write to a bare
+``ml_validator_model_{MARKET}.pkl`` that ai_validator.py never loads (it
+only loads the ``_day``/``_swing`` suffixed files), so every EOD retrain
+here silently had zero effect on live trading.
+
+Phase 1 chunk 2 (2026-12-17): the EOD retrain used to dump a BARE
+classifier over the swing bundle, silently discarding the isotonic
+calibrator ml_trainer had fit -- every EOD, live confidence reverted to
+uncalibrated raw scores until the next full retrain. It now saves a
+full bundle (model + calibrator fit on purged-CV out-of-fold
+predictions + feature-schema stamp), and if it cannot produce a
+calibrated bundle it REFUSES to overwrite an existing calibrated one.
 """
 
 import os
@@ -24,7 +32,9 @@ import joblib
 import xgboost as xgb
 
 from config import config
-from features import FEATURE_COLUMNS, SENTIMENT_PLACEHOLDER
+from features import FEATURE_COLUMNS, FEATURE_SCHEMA_VERSION
+from labels import triple_barrier_labels
+from ml_cv import purged_kfold_splits
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +94,8 @@ class ContinuousLearning:
         """
         # Log the exact shared feature vector (features.py) when the
         # signal carries one, so EOD retraining rows match training/
-        # live definitions bit-for-bit. sentiment_score is pinned to
-        # the deprecated placeholder (features.py): the model was
-        # trained with it constant, and logging real sentiment here
-        # would retrain on a feature live serving no longer supplies.
+        # live definitions bit-for-bit. sentiment_score is not logged:
+        # it left the feature schema in v2 (constant in training).
         # The sentiment_score argument stays for call-site compatibility.
         ml = getattr(trend_signal, "ml_features", None) or {}
         new_row = {
@@ -98,7 +106,6 @@ class ContinuousLearning:
             "macd_signal": ml.get("macd_signal", trend_signal.macd_signal),
             "ema_signal": ml.get("ema_signal", trend_signal.ema_signal),
             "vwap_signal": ml.get("vwap_signal", trend_signal.vwap_signal),
-            "sentiment_score": SENTIMENT_PLACEHOLDER,
             "adx": ml.get("adx", trend_signal.adx),
             "atr_pct": ml.get("atr_pct", trend_signal.atr_pct),
             "volume_ratio": ml.get("volume_ratio", trend_signal.volume_ratio),
@@ -157,18 +164,29 @@ class ContinuousLearning:
                 # Align dates
                 hist.index = hist.index.strftime('%Y-%m-%d')
                 
+                # Triple-barrier outcome over the next 5 daily bars --
+                # the same label ml_trainer's swing model trains on.
+                # ATR for the lower barrier comes from the logged
+                # atr_pct (atr = atr_pct/100 * close at log time).
+                hist = hist.copy()
+                hist["atr"] = 0.0
                 mask = (df['symbol'] == sym) & (df['target'].isna())
                 for idx, row in df[mask].iterrows():
                     date_str = row['date']
                     if date_str in hist.index:
                         loc = hist.index.get_loc(date_str)
-                        # Ensure we have 5 days into the future
                         if loc + 5 < len(hist):
-                            current_close = hist.iloc[loc]['Close']
-                            future_close = hist.iloc[loc + 5]['Close']
-                            future_return = (future_close / current_close) - 1
-                            df.at[idx, 'target'] = 1 if future_return > 0.01 else 0
-                            updated_count += 1
+                            close = float(hist.iloc[loc]['Close'])
+                            hist.loc[hist.index[loc], "atr"] = (
+                                float(row.get("atr_pct", 0.0) or 0.0) / 100.0 * close)
+                            labelled = triple_barrier_labels(
+                                hist, config.risk, horizon_bars=5,
+                                session_tz=config.market.timezone,
+                                same_session_only=False)
+                            lab = labelled["label"].iloc[loc]
+                            if pd.notna(lab):
+                                df.at[idx, 'target'] = lab
+                                updated_count += 1
             except Exception as e:
                 logger.warning(f"Failed to fetch update data for {sym}: {e}")
 
@@ -179,24 +197,98 @@ class ContinuousLearning:
             # Retrain model
             labeled_df = df.dropna(subset=['target'])
             if len(labeled_df) > 200:  # Raised from 50 — need sufficient data for meaningful retraining
-                features = FEATURE_COLUMNS
-                # Only use features that exist in the logged data (backward compat)
-                available_features = [f for f in features if f in labeled_df.columns]
-                X = encode_categorical_features(labeled_df[available_features])
-                y = labeled_df['target'].astype(int)
-                
-                logger.info("Retraining XGBoost model on aggregated dataset (%d samples, %d features)...", len(X), len(available_features))
-                clf = xgb.XGBClassifier(
-                    n_estimators=200,
-                    max_depth=5,
-                    learning_rate=0.03,
-                    subsample=0.8,
-                    colsample_bytree=0.8,
-                    eval_metric='logloss',
-                    random_state=42
-                )
-                clf.fit(X, y)
-                # Atomic write: the trader may reload this file at any moment
-                joblib.dump(clf, self.model_path + ".tmp")
-                os.replace(self.model_path + ".tmp", self.model_path)
-                logger.info(f"Model successfully retrained and saved to {self.model_path}")
+                self._retrain_and_save(labeled_df)
+
+    def _existing_bundle_is_calibrated(self) -> bool:
+        try:
+            if os.path.exists(self.model_path):
+                loaded = joblib.load(self.model_path)
+                return isinstance(loaded, dict) and loaded.get("calibrator") is not None
+        except Exception:
+            pass
+        return False
+
+    def _retrain_and_save(self, labeled_df: pd.DataFrame) -> bool:
+        """Retrain the swing model and save a full calibrated bundle.
+
+        Returns False (writing nothing) when a calibrated bundle
+        cannot be produced and the existing bundle is calibrated --
+        overwriting it with a bare classifier is exactly the bug this
+        replaces. Calibration uses purged-CV out-of-fold predictions
+        (5-day embargo = the swing label horizon); logged rows carry
+        only a date, so label_end is date + 5 calendar days as the
+        purge approximation (conservative: weekends stretch it).
+        """
+        features = [f for f in FEATURE_COLUMNS if f in labeled_df.columns]
+        if features != FEATURE_COLUMNS:
+            logger.error(
+                "EOD retrain aborted: logged features %s do not match live "
+                "schema v%s %s -- refusing to train a mismatched model.",
+                features, FEATURE_SCHEMA_VERSION, FEATURE_COLUMNS)
+            return False
+        X = encode_categorical_features(labeled_df[features])
+        y = labeled_df['target'].astype(int)
+        if y.nunique() < 2:
+            logger.warning("EOD retrain skipped: single-class labels.")
+            return False
+
+        def make_clf():
+            return xgb.XGBClassifier(
+                n_estimators=200, max_depth=5, learning_rate=0.03,
+                subsample=0.8, colsample_bytree=0.8,
+                eval_metric='logloss', random_state=42)
+
+        timestamps = pd.to_datetime(labeled_df['date'])
+        label_ends = timestamps + pd.Timedelta(days=5)
+        oof = np.full(len(labeled_df), np.nan)
+        for train_idx, test_idx in purged_kfold_splits(
+                timestamps, label_ends, n_splits=5,
+                embargo=pd.Timedelta(days=5)):
+            if len(train_idx) == 0 or len(test_idx) == 0:
+                continue
+            if y.iloc[train_idx].nunique() < 2:
+                continue
+            fold_clf = make_clf()
+            fold_clf.fit(X.iloc[train_idx], y.iloc[train_idx])
+            oof[test_idx] = fold_clf.predict_proba(X.iloc[test_idx])[:, 1]
+
+        scored = ~np.isnan(oof)
+        calibrator = None
+        if scored.sum() >= 50 and len(np.unique(y.to_numpy()[scored])) == 2:
+            from ml_trainer import fit_calibrator, calibration_report
+            calibrator = fit_calibrator(oof[scored], y.to_numpy()[scored])
+            report = calibration_report(oof[scored], y.to_numpy()[scored], calibrator)
+            logger.info(
+                "EOD retrain calibration (n=%d OOF): Brier raw=%.4f -> "
+                "calibrated=%.4f", report["n"], report["brier_raw"],
+                report["brier_calibrated"])
+
+        if calibrator is None and self._existing_bundle_is_calibrated():
+            logger.error(
+                "EOD retrain REFUSED: could not fit a calibrator (%d OOF "
+                "rows) and the existing swing bundle is calibrated -- "
+                "keeping it rather than overwriting with an uncalibrated "
+                "model.", int(scored.sum()))
+            return False
+
+        logger.info("Retraining XGBoost model on aggregated dataset "
+                    "(%d samples, %d features)...", len(X), len(features))
+        clf = make_clf()
+        clf.fit(X, y)
+        bundle = {
+            "model": clf,
+            "calibrator": calibrator,
+            "feature_columns": FEATURE_COLUMNS,
+            "schema_version": FEATURE_SCHEMA_VERSION,
+            "mode": "swing",
+            "market": ACTIVE_MARKET,
+            "trained_at": datetime.utcnow().isoformat() + "Z",
+            "source": "continuous_learning_eod",
+        }
+        # Atomic write: the trader may reload this file at any moment
+        joblib.dump(bundle, self.model_path + ".tmp")
+        os.replace(self.model_path + ".tmp", self.model_path)
+        logger.info(f"Model successfully retrained and saved to {self.model_path} "
+                    f"(calibrated={calibrator is not None}, "
+                    f"schema v{FEATURE_SCHEMA_VERSION})")
+        return True

@@ -13,7 +13,7 @@ from datetime import datetime
 
 from config import config
 from decision_engine import Decision
-from features import FEATURE_COLUMNS, SENTIMENT_PLACEHOLDER
+from features import FEATURE_COLUMNS, FEATURE_SCHEMA_VERSION
 from trend_engine import TrendSignal
 from db import TradingDB
 
@@ -55,29 +55,58 @@ class AIValidator:
             self.enabled = False
 
     def _load_single_model(self, mode: str):
-        """Returns (model, calibrator). calibrator is None for a pre-calibration
-        pickle (a bare classifier, not the {"model", "calibrator"} bundle
-        ml_trainer.py now saves) -- old pickles keep working uncalibrated
-        until the next retrain replaces them.
+        """Returns (model, calibrator), or (None, None) when no usable model.
+
+        Feature-schema guard (Phase 1 chunk 2): a bundle whose stamped
+        feature_columns / schema_version does not match the live
+        FEATURE_COLUMNS is REFUSED, loudly. Serving it anyway would feed
+        misaligned inputs to the trees (the pre-chunk-2 behaviour
+        silently reordered columns to model.feature_names_in_ and would
+        have happily served an 11-feature sentiment-era model a
+        10-feature vector padded by column name). Refusal returns
+        confidence 0.0, which under FAIL_CLOSED_ENTRIES blocks new
+        entries (exits stay live) until a retrain publishes a matching
+        bundle -- the trainer agent retrains daily pre-open, or run
+        `python -m ml_trainer` manually. A bare pre-bundle classifier
+        is checked against its feature_names_in_ the same way; it only
+        loads if its schema already matches, uncalibrated.
         """
         path = self._get_model_path(mode)
         try:
-            if os.path.exists(path):
-                loaded = joblib.load(path)
-                if isinstance(loaded, dict) and "model" in loaded:
-                    model, calibrator = loaded["model"], loaded.get("calibrator")
-                else:
-                    model, calibrator = loaded, None
-                    logger.warning(
-                        f"{mode.upper()} ML Validator model at {path} is a pre-calibration "
-                        "pickle (bare classifier) -- confidence will be uncalibrated until "
-                        "the next retrain."
-                    )
-                logger.info(f"Successfully loaded {mode.upper()} ML Validator model from {path}")
-                return model, calibrator
-            else:
+            if not os.path.exists(path):
                 logger.warning(f"{mode.upper()} ML Validator model not found at {path}. Please run ml_trainer.py first.")
                 return None, None
+            loaded = joblib.load(path)
+            if isinstance(loaded, dict) and "model" in loaded:
+                model, calibrator = loaded["model"], loaded.get("calibrator")
+                bundle_columns = loaded.get("feature_columns")
+                bundle_version = loaded.get("schema_version")
+            else:
+                model, calibrator = loaded, None
+                bundle_columns = list(getattr(model, "feature_names_in_", []) or [])
+                bundle_version = None
+                logger.warning(
+                    f"{mode.upper()} ML Validator model at {path} is a pre-bundle "
+                    "pickle (bare classifier) -- confidence will be uncalibrated "
+                    "until the next retrain."
+                )
+            if bundle_columns != FEATURE_COLUMNS or (
+                bundle_version is not None
+                and bundle_version != FEATURE_SCHEMA_VERSION
+            ):
+                logger.error(
+                    "SCHEMA MISMATCH: refusing to serve %s model at %s -- bundle "
+                    "schema v%s features %s != live schema v%s features %s. "
+                    "ML confidence unavailable; with FAIL_CLOSED_ENTRIES on, "
+                    "new entries are BLOCKED until a retrain on the current "
+                    "schema publishes (trainer agent pre-open, or "
+                    "`python -m ml_trainer`).",
+                    mode.upper(), path, bundle_version, bundle_columns,
+                    FEATURE_SCHEMA_VERSION, FEATURE_COLUMNS,
+                )
+                return None, None
+            logger.info(f"Successfully loaded {mode.upper()} ML Validator model from {path}")
+            return model, calibrator
         except Exception as e:
             logger.error(f"Failed to load {mode.upper()} ML Validator model: {e}")
             return None, None
@@ -121,12 +150,9 @@ class AIValidator:
             # same bars. The label-mapping fallback exists only for
             # hand-constructed TrendSignals (tests).
             #
-            # sentiment_score is deliberately NOT passed through: the
-            # model was trained with it constant 0.0, so a live value is
-            # noise input to trees that never split on it. It is pinned
-            # to features.SENTIMENT_PLACEHOLDER on every path until the
-            # retrain drops the column (Phase 1 chunk 2). The argument
-            # stays for call-site compatibility; sentiment still feeds
+            # sentiment_score is NOT a model input (dropped in schema
+            # v2 -- it was constant in training). The argument stays
+            # for call-site compatibility; sentiment still feeds
             # decision_engine's combined score separately.
             if getattr(trend_signal, "ml_features", None):
                 row = {col: trend_signal.ml_features[col]
@@ -141,20 +167,27 @@ class AIValidator:
                     'macd_signal': macd_val,
                     'ema_signal': ema_val,
                     'vwap_signal': vwap_val,
-                    'sentiment_score': SENTIMENT_PLACEHOLDER,
                     'adx': trend_signal.adx,
                     'atr_pct': trend_signal.atr_pct,
                     'volume_ratio': trend_signal.volume_ratio,
                     'bb_position': trend_signal.bb_position,
                     'price_vs_sma50': trend_signal.price_vs_sma50,
                 }
-            row['sentiment_score'] = SENTIMENT_PLACEHOLDER
-            features = pd.DataFrame([row])
-            
-            if hasattr(model, 'feature_names_in_'):
-                expected_features = list(model.feature_names_in_)
-                features = features[expected_features]
-            
+            # Exact live schema, exact order. No silent reordering to
+            # the model's expected columns: _load_single_model already
+            # refused any bundle whose schema differs, so a mismatch
+            # here means the in-memory model was swapped -- fail loud
+            # (confidence 0 -> fail-closed) rather than misalign.
+            features = pd.DataFrame([row], columns=FEATURE_COLUMNS)
+            expected = list(getattr(model, 'feature_names_in_', FEATURE_COLUMNS))
+            if expected != FEATURE_COLUMNS:
+                logger.error(
+                    "SCHEMA MISMATCH at serve time (%s): model expects %s, "
+                    "live schema v%s is %s -- returning no confidence.",
+                    mode, expected, FEATURE_SCHEMA_VERSION, FEATURE_COLUMNS,
+                )
+                return 0.0
+
             prob_success = model.predict_proba(features)[0][1]
             if calibrator is not None:
                 prob_success = calibrator.transform([prob_success])[0]
