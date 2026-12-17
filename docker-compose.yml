@@ -211,6 +211,7 @@ services:
       - HC_AGENT=trader
       - APCA_API_KEY_ID=${APCA_API_KEY_ID}
       - APCA_API_SECRET_KEY=${APCA_API_SECRET_KEY}
+      - ALPACA_DATA_FEED=${ALPACA_DATA_FEED:-iex}
       - TRADING_MODE=${TRADING_MODE:-paper}
       - EOD_API_KEY=${EOD_API_KEY}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
@@ -310,6 +311,7 @@ services:
       # read-only Alpaca data keys or every US fetch fails and it approves blindly.
       - APCA_API_KEY_ID=${APCA_API_KEY_ID}
       - APCA_API_SECRET_KEY=${APCA_API_SECRET_KEY}
+      - ALPACA_DATA_FEED=${ALPACA_DATA_FEED:-iex}
       # Match the live trader's entry path so the backtest screen tests the
       # ML-driven strategy that actually trades, not the classic trend path.
       - AI_VALIDATION_ENABLED=${AI_VALIDATION_ENABLED:-true}
@@ -331,6 +333,7 @@ services:
       # the regime classifier gets "No index data" and never publishes a regime.
       - APCA_API_KEY_ID=${APCA_API_KEY_ID}
       - APCA_API_SECRET_KEY=${APCA_API_SECRET_KEY}
+      - ALPACA_DATA_FEED=${ALPACA_DATA_FEED:-iex}
 
   trainer-us:
     <<: *agent-base
@@ -340,6 +343,14 @@ services:
       - TRADING_MARKET=US
       - REDIS_URL=redis://redis:6379/0
       - HC_AGENT=trainer
+      # US training bars come from Alpaca on the shared feed (Phase 1
+      # chunk 2); the trainer needs the same keys/feed as live or it
+      # aborts loudly instead of training on yfinance.
+      - APCA_API_KEY_ID=${APCA_API_KEY_ID}
+      - APCA_API_SECRET_KEY=${APCA_API_SECRET_KEY}
+      - ALPACA_DATA_FEED=${ALPACA_DATA_FEED:-iex}
+      - US_TRAINING_SOURCE=${US_TRAINING_SOURCE:-alpaca}
+      - DAY_TRAIN_DAYS=${DAY_TRAIN_DAYS:-60}
       - EOD_API_KEY=${EOD_API_KEY}
       - TZ=America/New_York
 
@@ -356,6 +367,7 @@ services:
       - HC_AGENT=flow
       - APCA_API_KEY_ID=${APCA_API_KEY_ID}
       - APCA_API_SECRET_KEY=${APCA_API_SECRET_KEY}
+      - ALPACA_DATA_FEED=${ALPACA_DATA_FEED:-iex}
       - TRADING_MODE=${TRADING_MODE:-paper}
       - TZ=America/New_York
       # HELD OFF until the account clears the size where this is worth its

@@ -407,12 +407,11 @@ class DecisionEngine:
 
         Single source of truth for the ATR-dynamic stop — used both where the
         stop order is priced and by the risk-per-trade cap, so the cap always
-        sizes against the stop the trade will actually have.
+        sizes against the stop the trade will actually have. The definition
+        itself lives on RiskConfig (config.py) so labels.py can use the
+        identical stop as the triple-barrier lower barrier.
         """
-        if price <= 0:
-            return self._risk.stop_loss_pct
-        atr_pct = (atr * 2.0) / price if atr > 0 else self._risk.stop_loss_pct
-        return max(self._risk.stop_loss_pct, min(0.05, atr_pct))
+        return self._risk.dynamic_stop_pct(price, atr)
 
     def available_risk_pct(self, open_positions: Dict) -> float:
         """Risk budget (as a fraction of NAV) this trade may consume.
