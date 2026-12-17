@@ -270,10 +270,14 @@ class AlpacaConnector:
                 for s in os.getenv("ALPACA_IGNORE_SYMBOLS", "").split(",")
                 if s.strip()}
 
-    def get_positions(self) -> Optional[Dict[str, Dict]]:
+    def get_positions(self, include_ignored: bool = False) -> Optional[Dict[str, Dict]]:
+        """Broker positions. Ignored symbols (other agents' holdings) are
+        hidden by default; pass include_ignored=True for broker-truth reads
+        (short-sale guard, the owning agent's reconciliation) so behaviour
+        never depends on ALPACA_IGNORE_SYMBOLS being unset in a container."""
         if not self.trading_client:
             return None
-        ignored = self.ignored_symbols()
+        ignored = set() if include_ignored else self.ignored_symbols()
         try:
             alpaca_positions = self.trading_client.get_all_positions()
             positions = {}
@@ -324,7 +328,7 @@ class AlpacaConnector:
             return None
 
         if action.upper() == "SELL" and not config.risk.allow_short_selling:
-            positions = self.get_positions()
+            positions = self.get_positions(include_ignored=True) or {}
             held_qty = float(positions.get(symbol, {}).get("quantity", 0))
             if held_qty <= 0:
                 logger.warning("Short selling blocked for %s.", symbol)
@@ -354,38 +358,46 @@ class AlpacaConnector:
             logger.error("Failed to place MARKET order for %s: %s", symbol, exc)
             return None
 
-    def get_order_fill_price(self, order_id: str, max_wait: float = 3.0) -> Optional[float]:
-        """
-        Return the actual average fill price for *order_id*.
+    def get_order_fill(self, order_id: str, max_wait: float = 10.0):
+        """(filled_qty, filled_avg_price) for *order_id*, or None.
 
-        Market orders usually fill within a fraction of a second, but
-        ``submit_order`` returns before the fill is reported. Poll the order
-        briefly until ``filled_avg_price`` is populated.
-
-        Returns the fill price as a float, or ``None`` if the order is not
-        filled within *max_wait* seconds (caller should fall back to another
-        authoritative source rather than a live quote).
+        Polls until the order reaches a terminal state or *max_wait*
+        elapses. A partially filled order that is still working at the
+        deadline returns the partial fill seen so far (qty may grow later —
+        callers reconcile against the broker position). Returns None only
+        when no fill information could be obtained at all.
         """
         if not self.trading_client or not order_id:
             return None
         deadline = time.monotonic() + max_wait
+        partial = None
         while True:
             try:
                 order = self.trading_client.get_order_by_id(order_id)
+                qty = float(getattr(order, "filled_qty", 0) or 0)
                 fill = getattr(order, "filled_avg_price", None)
-                if fill is not None and float(fill) > 0:
-                    return float(fill)
+                if qty > 0 and fill is not None and float(fill) > 0:
+                    partial = (qty, float(fill))
                 status = str(getattr(order, "status", "")).lower()
+                if "filled" in status and "partially" not in status:
+                    return partial
                 if status in ("canceled", "cancelled", "rejected", "expired"):
-                    logger.warning("Order %s reached terminal status %s with no fill.", order_id, status)
-                    return None
+                    if partial is None:
+                        logger.warning("Order %s reached terminal status %s with no fill.", order_id, status)
+                    return partial
             except Exception as exc:
-                logger.error("Failed to fetch fill price for order %s: %s", order_id, exc)
-                return None
+                logger.error("Failed to fetch fill for order %s: %s", order_id, exc)
+                return partial
             if time.monotonic() >= deadline:
-                logger.warning("Fill price for order %s not available after %.1fs.", order_id, max_wait)
-                return None
+                if partial is None:
+                    logger.warning("Fill for order %s not available after %.1fs.", order_id, max_wait)
+                return partial
             time.sleep(0.2)
+
+    def get_order_fill_price(self, order_id: str, max_wait: float = 3.0) -> Optional[float]:
+        """Average fill price for *order_id*, or None (see get_order_fill)."""
+        fill = self.get_order_fill(order_id, max_wait=max_wait)
+        return fill[1] if fill else None
 
     def get_last_fill_price(self, symbol: str, side: str = "sell") -> Optional[float]:
         """

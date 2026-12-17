@@ -393,6 +393,15 @@ services:
       - FLOW_ENABLED=${FLOW_ENABLED:-false}
       - FLOW_SYMBOL=${FLOW_SYMBOL:-TLT}
       - FLOW_ALLOC_PCT=${FLOW_ALLOC_PCT:-0.5}
+      # Validated rule timing (defaults = validated spec; changing these
+      # deploys an untested variant — see research/calendar_flow.py).
+      - FLOW_ENTRY_DAYS_BEFORE_END=${FLOW_ENTRY_DAYS_BEFORE_END:-7}
+      - FLOW_EXIT_DAYS_BEFORE_END=${FLOW_EXIT_DAYS_BEFORE_END:-1}
+      - FLOW_ACT_WINDOW_MIN=${FLOW_ACT_WINDOW_MIN:-15}
+      # NOTE: do not set ALPACA_IGNORE_SYMBOLS here — that is agent-us's
+      # shield against adopting this position. (Broker-truth reads in the
+      # connector now pass include_ignored=True, so exits no longer depend
+      # on it being unset, but flow-us has no reason to hide its own symbol.)
 
   # =========================================================================
   # UK (LSE / IBKR GIA) — standalone long-term growth investing bot.
