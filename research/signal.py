@@ -22,7 +22,8 @@ Example
                 c = df["Close"]
                 if len(c) < 60:
                     continue
-                sma50 = c.rolling(50).mean().iloc[-1]
+                from features import sma
+                sma50 = sma(c, 50).iloc[-1]
                 if c.iloc[-1] <= sma50:
                     continue                      # not an uptrend
                 drawdown = c.iloc[-1] / c.iloc[-20:].max() - 1

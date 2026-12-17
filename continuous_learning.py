@@ -2,7 +2,7 @@
 continuous_learning.py
 ======================
 Handles the online learning aspect of the ML Validator.
-Logs daily features (including fresh news sentiment) and periodically
+Logs daily features and periodically
 retrains the XGBoost model so it learns from new market regimes.
 
 This is specifically the SWING model's continuous learner: the target is a
@@ -24,6 +24,7 @@ import joblib
 import xgboost as xgb
 
 from config import config
+from features import FEATURE_COLUMNS, SENTIMENT_PLACEHOLDER
 
 logger = logging.getLogger(__name__)
 
@@ -81,20 +82,28 @@ class ContinuousLearning:
         Appends the day's features to the CSV. The 'target' is left empty 
         and filled in later by the retrain script after 5 days have passed.
         """
+        # Log the exact shared feature vector (features.py) when the
+        # signal carries one, so EOD retraining rows match training/
+        # live definitions bit-for-bit. sentiment_score is pinned to
+        # the deprecated placeholder (features.py): the model was
+        # trained with it constant, and logging real sentiment here
+        # would retrain on a feature live serving no longer supplies.
+        # The sentiment_score argument stays for call-site compatibility.
+        ml = getattr(trend_signal, "ml_features", None) or {}
         new_row = {
             "date": datetime.utcnow().strftime('%Y-%m-%d'),
             "symbol": symbol,
-            "rsi": trend_signal.rsi,
-            "rsi_slope": trend_signal.rsi_slope,
-            "macd_signal": trend_signal.macd_signal,
-            "ema_signal": trend_signal.ema_signal,
-            "vwap_signal": trend_signal.vwap_signal,
-            "sentiment_score": sentiment_score,
-            "adx": trend_signal.adx,
-            "atr_pct": trend_signal.atr_pct,
-            "volume_ratio": trend_signal.volume_ratio,
-            "bb_position": trend_signal.bb_position,
-            "price_vs_sma50": trend_signal.price_vs_sma50,
+            "rsi": ml.get("rsi", trend_signal.rsi),
+            "rsi_slope": ml.get("rsi_slope", trend_signal.rsi_slope),
+            "macd_signal": ml.get("macd_signal", trend_signal.macd_signal),
+            "ema_signal": ml.get("ema_signal", trend_signal.ema_signal),
+            "vwap_signal": ml.get("vwap_signal", trend_signal.vwap_signal),
+            "sentiment_score": SENTIMENT_PLACEHOLDER,
+            "adx": ml.get("adx", trend_signal.adx),
+            "atr_pct": ml.get("atr_pct", trend_signal.atr_pct),
+            "volume_ratio": ml.get("volume_ratio", trend_signal.volume_ratio),
+            "bb_position": ml.get("bb_position", trend_signal.bb_position),
+            "price_vs_sma50": ml.get("price_vs_sma50", trend_signal.price_vs_sma50),
             "predicted_prob": predicted_prob,
             "target": None  # Unknown until 5 days pass
         }
@@ -170,7 +179,7 @@ class ContinuousLearning:
             # Retrain model
             labeled_df = df.dropna(subset=['target'])
             if len(labeled_df) > 200:  # Raised from 50 — need sufficient data for meaningful retraining
-                features = ['rsi', 'rsi_slope', 'macd_signal', 'ema_signal', 'vwap_signal', 'sentiment_score', 'adx', 'atr_pct', 'volume_ratio', 'bb_position', 'price_vs_sma50']
+                features = FEATURE_COLUMNS
                 # Only use features that exist in the logged data (backward compat)
                 available_features = [f for f in features if f in labeled_df.columns]
                 X = encode_categorical_features(labeled_df[available_features])

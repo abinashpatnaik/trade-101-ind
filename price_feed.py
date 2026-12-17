@@ -243,7 +243,7 @@ class PriceFeed:
                 timeframe=tf,
                 start=start_dt,
                 end=end_dt,
-                feed=os.getenv("ALPACA_DATA_FEED", "iex")
+                feed=config.alpaca.data_feed
             )
             bars = self.alpaca_client.get_stock_bars(req)
             if not bars.data or symbol not in bars.data:
@@ -446,21 +446,13 @@ class PriceFeed:
     @staticmethod
     def calculate_vwap(df: pd.DataFrame) -> Optional[pd.Series]:
         """
-        Calculate the Volume Weighted Average Price (VWAP) for each bar in *df*.
+        Session VWAP for each bar in *df* (features.session_vwap).
 
-        VWAP = cumulative(typical_price × volume) / cumulative(volume)
-
-        where ``typical_price = (High + Low + Close) / 3``.
-
-        Parameters
-        ----------
-        df:
-            DataFrame with columns Open, High, Low, Close, Volume.
-
-        Returns
-        -------
-        pd.Series or None
-            VWAP series indexed like *df*, or None if required columns are missing.
+        Resets every trading day in the market timezone -- this used to
+        accumulate over the whole fetched multi-day window, so "VWAP"
+        was really a multi-day average that drifted further from the
+        session VWAP the longer the lookback. Kept as a thin wrapper
+        for existing callers; the definition lives in features.py.
         """
         required = {"High", "Low", "Close", "Volume"}
         if not required.issubset(df.columns):
@@ -468,12 +460,9 @@ class PriceFeed:
             return None
 
         try:
-            typical_price = (df["High"] + df["Low"] + df["Close"]) / 3.0
-            cum_tp_vol = (typical_price * df["Volume"]).cumsum()
-            cum_vol = df["Volume"].cumsum()
+            from features import session_vwap
 
-            # Avoid division by zero on bars with zero volume.
-            vwap = cum_tp_vol / cum_vol.replace(0, float("nan"))
+            vwap = session_vwap(df, session_tz=config.market.timezone)
             vwap.name = "VWAP"
             return vwap
 

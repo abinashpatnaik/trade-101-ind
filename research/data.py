@@ -37,10 +37,37 @@ DEFAULT_CACHE = os.getenv("RESEARCH_CACHE", "/tmp/research_cache")
 
 # yfinance refuses intraday requests older than this.
 YF_INTRADAY_LIMIT_DAYS = 58
-# Regular US session in UTC (Alpaca returns extended hours too; the live
-# system does not trade them, so including them would test a different system).
-US_RTH_START_MIN = 13 * 60 + 30
-US_RTH_END_MIN = 20 * 60
+# Regular US session, America/New_York wall-clock (Alpaca returns
+# extended hours too; the live system does not trade them, so including
+# them would test a different system). This used to be hardcoded as
+# 13:30-20:00 UTC -- correct only in EDT; in EST months it kept
+# 08:30-09:30 ET pre-market bars and dropped the 15:00-16:00 ET hour.
+US_RTH_TZ = "America/New_York"
+US_RTH_START_MIN = 9 * 60 + 30
+US_RTH_END_MIN = 16 * 60
+
+
+def filter_us_rth(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep only regular-session bars (09:30 <= t < 16:00 New York).
+
+    Index must be tz-aware (Alpaca bars are UTC); conversion handles
+    EST/EDT. Bar timestamps are bar-start times, so the 15:55 5m bar
+    is the last one kept.
+    """
+    idx = df.index.tz_convert(US_RTH_TZ)
+    mins = idx.hour * 60 + idx.minute
+    return df[(mins >= US_RTH_START_MIN) & (mins < US_RTH_END_MIN)]
+
+
+def _alpaca_feed() -> str:
+    """The shared US data feed (config.alpaca.data_feed, default iex).
+
+    Research must see the same tape as live; this used to pass no feed
+    at all, leaving Alpaca's server-side default to decide. Imported
+    lazily so importing research.data stays side-effect-free.
+    """
+    from config import config
+    return config.alpaca.data_feed
 
 
 class BarSource:
@@ -187,6 +214,8 @@ class BarSource:
     def bars_5m(self, symbol: str, start: datetime, end: datetime) -> Optional[pd.DataFrame]:
         """5-minute bars over ``[start, end)``. Returns None when unavailable."""
         key = f"{symbol}_{start:%Y%m%d}_{end:%Y%m%d}"
+        if self.market == "US":
+            key += f"_{_alpaca_feed()}_rthny"
         hit = self._cached("m5", key)
         if hit is not None:
             return hit
@@ -209,7 +238,7 @@ class BarSource:
             req = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame(5, TimeFrameUnit.Minute),
-                start=start, end=end)
+                start=start, end=end, feed=_alpaca_feed())
             df = self._alpaca_client().get_stock_bars(req).df
         except Exception as exc:
             logger.debug("alpaca 5m failed for %s: %s", symbol, exc)
@@ -219,9 +248,7 @@ class BarSource:
         if isinstance(df.index, pd.MultiIndex):
             df = df.xs(symbol, level=0)
         df = self._normalise(df)[["Open", "High", "Low", "Close", "Volume"]]
-        idx = df.index.tz_convert("UTC")
-        mins = idx.hour * 60 + idx.minute
-        return df[(mins >= US_RTH_START_MIN) & (mins < US_RTH_END_MIN)]
+        return filter_us_rth(df)
 
     def _in_5m(self, symbol, start, end) -> Optional[pd.DataFrame]:
         # Prefer Kite: it reaches back years, yfinance only ~58 days.
@@ -247,6 +274,11 @@ class BarSource:
         time.sleep(0.3)      # be polite; yfinance bans aggressive callers
         return df
 
+    def _daily_key(self, symbol: str, years: int) -> str:
+        if self.market == "US":
+            return f"{symbol}_{years}y_{_alpaca_feed()}"
+        return f"{symbol}_{years}y"
+
     def daily(self, symbols: List[str], years: int = 2) -> Dict[str, pd.DataFrame]:
         """Daily bars per symbol — the ranking input for point-in-time selection."""
         start = datetime.utcnow() - timedelta(days=365 * years)
@@ -254,7 +286,7 @@ class BarSource:
         out: Dict[str, pd.DataFrame] = {}
         missing = []
         for s in symbols:
-            hit = self._cached("daily", f"{s}_{years}y")
+            hit = self._cached("daily", self._daily_key(s, years))
             if hit is not None:
                 out[s] = hit
             else:
@@ -267,7 +299,7 @@ class BarSource:
         else:
             fetched = self._in_daily(missing, start, end)
         for s, df in fetched.items():
-            self._store("daily", f"{s}_{years}y", df)
+            self._store("daily", self._daily_key(s, years), df)
             out[s] = df
         return out
 
@@ -277,7 +309,8 @@ class BarSource:
         out = {}
         try:
             req = StockBarsRequest(symbol_or_symbols=list(symbols),
-                                   timeframe=TimeFrame.Day, start=start, end=end)
+                                   timeframe=TimeFrame.Day, start=start, end=end,
+                                   feed=_alpaca_feed())
             df = self._alpaca_client().get_stock_bars(req).df
         except Exception as exc:
             logger.warning("alpaca daily failed: %s", exc)

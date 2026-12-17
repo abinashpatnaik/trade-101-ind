@@ -19,6 +19,9 @@ from sklearn.metrics import accuracy_score, brier_score_loss, classification_rep
 from sklearn.isotonic import IsotonicRegression
 
 from config import config
+from features import FEATURE_COLUMNS
+from features import build_features as _shared_build_features
+from features import rsi as calculate_rsi  # re-exported for existing callers/tests
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -102,90 +105,20 @@ def calibration_report(oof_probs, oof_labels, calibrator: IsotonicRegression) ->
     }
 
 
-def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).fillna(0)
-    loss = (-delta.where(delta < 0, 0)).fillna(0)
-    avg_gain = gain.rolling(window=period, min_periods=1).mean()
-    avg_loss = loss.rolling(window=period, min_periods=1).mean()
-    rs = avg_gain / (avg_loss + 1e-9)
-    return 100 - (100 / (1 + rs))
-
 def build_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Engineer features matching trend_engine.py — v2 with improved feature set."""
-    df = df.copy()
-    
-    # RSI
-    df['rsi'] = calculate_rsi(df['Close'], 14)
-    
-    # RSI Slope (rate of change of RSI over 3 periods — detects momentum shifts)
-    df['rsi_slope'] = df['rsi'].diff(3).fillna(0.0)
-    
-    # EMA
-    df['ema_9'] = df['Close'].ewm(span=9, adjust=False).mean()
-    df['ema_21'] = df['Close'].ewm(span=21, adjust=False).mean()
-    df['ema_signal'] = np.where(df['ema_9'] > df['ema_21'], 1, -1)
-    
-    # MACD
-    ema_12 = df['Close'].ewm(span=12, adjust=False).mean()
-    ema_26 = df['Close'].ewm(span=26, adjust=False).mean()
-    df['macd'] = ema_12 - ema_26
-    df['macd_sig_line'] = df['macd'].ewm(span=9, adjust=False).mean()
-    df['macd_signal'] = np.where(df['macd'] > df['macd_sig_line'], 1, -1)
-    
-    # VWAP proxy for daily data (Typical Price SMA)
-    typical_price = (df['High'] + df['Low'] + df['Close']) / 3
-    df['vwap_proxy'] = typical_price.rolling(window=14).mean()
-    df['vwap_signal'] = np.where(df['Close'] > df['vwap_proxy'], 1, -1)
-    
-    # REMOVED: overall_trend was a redundant linear combination of ema/macd/vwap signals
-    # Instead, the model can learn the combination itself with more discriminative power
-    
-    # Sentiment: set to 0.0 (neutral) during training to avoid train/serve skew.
-    # At inference time, real sentiment is provided. By training with neutral sentiment,
-    # the model learns to NOT rely on this noisy feature, preventing corruption.
-    df['sentiment_score'] = 0.0
-    
-    # ADX (Average Directional Index — trend strength)
-    high = df['High']
-    low = df['Low']
-    close = df['Close']
-    period = 14
-    plus_dm = high.diff()
-    minus_dm = -low.diff()
-    plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0.0)
-    minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0.0)
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr_smooth = tr.rolling(window=period).mean()
-    plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr_smooth)
-    minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr_smooth)
-    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1))
-    df['adx'] = dx.rolling(window=period).mean().fillna(0.0)
-    
-    # ATR Percentage (volatility relative to price — helps model avoid high-noise stocks)
-    df['atr_pct'] = (atr_smooth / df['Close']).fillna(0.0) * 100
-    
-    # Volume Ratio
-    avg_vol = df['Volume'].rolling(window=20, min_periods=1).mean()
-    df['volume_ratio'] = (df['Volume'] / avg_vol.replace(0, 1)).fillna(1.0)
-    
-    # Bollinger Band Position (where price sits within the bands, 0-1)
-    sma_20 = df['Close'].rolling(window=20).mean()
-    std_20 = df['Close'].rolling(window=20).std()
-    bb_upper = sma_20 + (2 * std_20)
-    bb_lower = sma_20 - (2 * std_20)
-    bb_width = (bb_upper - bb_lower).replace(0, 1e-9)
-    df['bb_position'] = ((df['Close'] - bb_lower) / bb_width).clip(0, 1).fillna(0.5)
-    
-    # Price vs SMA50 (longer-term trend context)
-    sma_50 = df['Close'].rolling(window=50).mean()
-    df['price_vs_sma50'] = ((df['Close'] / sma_50) - 1.0).fillna(0.0) * 100  # % above/below
-    
-    return df
-    
+    """Training features -- features.build_features, the ONE definition
+    shared with live (trend_engine/ai_validator) and research.
+
+    Phase 1 (2026-12-17): this used to be a private reimplementation
+    whose RSI (simple-mean), VWAP (14-bar typical-price SMA proxy, not
+    volume-weighted), ATR% (SMA true range) and MACD/EMA seeding all
+    disagreed with the live pandas-ta path, so the model was served
+    inputs from a different distribution than it was trained on.
+    Session timezone is the market's so VWAP resets on the local
+    trading day, exactly as live.
+    """
+    return _shared_build_features(df, session_tz=config.market.timezone)
+
 def train_model():
     logger.info("Starting Dual-Model Training Process...")
     swing_success = _train_single_model(
@@ -296,8 +229,9 @@ def _train_single_model(mode: str, period: str, interval: str, future_periods: i
         except Exception as e:
             logger.error(f"[{mode.upper()}] Failed to apply continuous learning from trades DB: {e}")
             
-    # V2 feature set: removed redundant overall_trend, added atr_pct, bb_position, rsi_slope, price_vs_sma50
-    features = ['rsi', 'rsi_slope', 'macd_signal', 'ema_signal', 'vwap_signal', 'sentiment_score', 'adx', 'atr_pct', 'volume_ratio', 'bb_position', 'price_vs_sma50']
+    # Shared feature set (features.py). sentiment_score is a deprecated
+    # constant placeholder until the chunk-2 retrain drops it.
+    features = FEATURE_COLUMNS
     
     # Drop rows with NaN targets or features
     full_df = full_df.dropna(subset=['target'] + features)

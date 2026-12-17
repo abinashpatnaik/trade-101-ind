@@ -13,6 +13,7 @@ from datetime import datetime
 
 from config import config
 from decision_engine import Decision
+from features import FEATURE_COLUMNS, SENTIMENT_PLACEHOLDER
 from trend_engine import TrendSignal
 from db import TradingDB
 
@@ -115,23 +116,40 @@ class AIValidator:
             return 0.0
 
         try:
-            macd_val = 1 if trend_signal.macd_signal == "bullish" else (-1 if trend_signal.macd_signal == "bearish" else 0)
-            ema_val = 1 if trend_signal.ema_signal == "bullish" else (-1 if trend_signal.ema_signal == "bearish" else 0)
-            vwap_val = 1 if trend_signal.vwap_signal == "above" else -1
-
-            features = pd.DataFrame([{
-                'rsi': trend_signal.rsi,
-                'rsi_slope': trend_signal.rsi_slope,
-                'macd_signal': macd_val,
-                'ema_signal': ema_val,
-                'vwap_signal': vwap_val,
-                'sentiment_score': sentiment_score,
-                'adx': trend_signal.adx,
-                'atr_pct': trend_signal.atr_pct,
-                'volume_ratio': trend_signal.volume_ratio,
-                'bb_position': trend_signal.bb_position,
-                'price_vs_sma50': trend_signal.price_vs_sma50,
-            }])
+            # Prefer the exact shared feature vector TrendEngine computed
+            # via features.py -- bit-identical to a training row on the
+            # same bars. The label-mapping fallback exists only for
+            # hand-constructed TrendSignals (tests).
+            #
+            # sentiment_score is deliberately NOT passed through: the
+            # model was trained with it constant 0.0, so a live value is
+            # noise input to trees that never split on it. It is pinned
+            # to features.SENTIMENT_PLACEHOLDER on every path until the
+            # retrain drops the column (Phase 1 chunk 2). The argument
+            # stays for call-site compatibility; sentiment still feeds
+            # decision_engine's combined score separately.
+            if getattr(trend_signal, "ml_features", None):
+                row = {col: trend_signal.ml_features[col]
+                       for col in FEATURE_COLUMNS}
+            else:
+                macd_val = 1 if trend_signal.macd_signal == "bullish" else (-1 if trend_signal.macd_signal == "bearish" else 0)
+                ema_val = 1 if trend_signal.ema_signal == "bullish" else (-1 if trend_signal.ema_signal == "bearish" else 0)
+                vwap_val = 1 if trend_signal.vwap_signal == "above" else (-1 if trend_signal.vwap_signal == "below" else 0)
+                row = {
+                    'rsi': trend_signal.rsi,
+                    'rsi_slope': trend_signal.rsi_slope,
+                    'macd_signal': macd_val,
+                    'ema_signal': ema_val,
+                    'vwap_signal': vwap_val,
+                    'sentiment_score': SENTIMENT_PLACEHOLDER,
+                    'adx': trend_signal.adx,
+                    'atr_pct': trend_signal.atr_pct,
+                    'volume_ratio': trend_signal.volume_ratio,
+                    'bb_position': trend_signal.bb_position,
+                    'price_vs_sma50': trend_signal.price_vs_sma50,
+                }
+            row['sentiment_score'] = SENTIMENT_PLACEHOLDER
+            features = pd.DataFrame([row])
             
             if hasattr(model, 'feature_names_in_'):
                 expected_features = list(model.feature_names_in_)
