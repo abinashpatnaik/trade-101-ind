@@ -295,6 +295,28 @@ def _labelled_frame(mode: str, bars_by_symbol: dict) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
+def cl_target_overrides_enabled() -> bool:
+    """Whether trade-outcome target overrides may relabel training rows.
+
+    Default OFF (Phase 2, 2026-12-17): _apply_trade_outcome_overrides
+    matches trades by (symbol, calendar date) only, so every bar of a
+    traded symbol-day -- before entry and after exit -- is relabelled
+    by that day's gross P&L sign (4,209 row-assignments from 197 trades
+    in the 2026-12-17 US retrain), imposed on both the day label and
+    the 5-day swing label, before base rate / AUC / calibration /
+    thresholds are computed. That distorts every downstream metric in
+    an unknown direction, with selection bias toward days/symbols the
+    old policy traded. The override code path is kept intact for a
+    possible future entry-bar / net-P&L redesign; set
+    CL_TARGET_OVERRIDES_ENABLED=true to re-enable the current coarse
+    behaviour explicitly.
+    """
+    return str(os.getenv("CL_TARGET_OVERRIDES_ENABLED", "false")).strip().lower() in (
+        "true", "1", "yes", "on",
+    )
+
+
+
 def _apply_trade_outcome_overrides(full_df: pd.DataFrame, mode: str) -> pd.DataFrame:
     """Override labels with real trade outcomes where a trade exists.
 
@@ -303,6 +325,13 @@ def _apply_trade_outcome_overrides(full_df: pd.DataFrame, mode: str) -> pd.DataF
     but now it at least matches: see _labelled_frame for the
     RangeIndex bug that made this a permanent no-op.
     """
+    if not cl_target_overrides_enabled():
+        logger.warning(
+            f"[{mode.upper()}] Continuous-learning target overrides DISABLED "
+            "(CL_TARGET_OVERRIDES_ENABLED not true): training labels are the "
+            "clean triple-barrier labels; base rate/AUC/calibration/thresholds "
+            "are computed without trade-outcome relabelling.")
+        return full_df
     db_path = os.path.join(os.path.dirname(__file__), "data", f"trading_{ACTIVE_MARKET}.db")
     if not os.path.exists(db_path) or full_df.empty:
         return full_df
@@ -331,7 +360,7 @@ def _apply_trade_outcome_overrides(full_df: pd.DataFrame, mode: str) -> pd.DataF
             if mask.any():
                 full_df.loc[mask, 'target'] = is_win
                 overrides += int(mask.sum())
-        logger.info(f"[{mode.upper()}] Applied {overrides} continuous learning "
+        logger.warning(f"[{mode.upper()}] CL_TARGET_OVERRIDES_ENABLED=true: applied {overrides} continuous learning "
                     "target overrides based on real trades.")
         return full_df.drop(columns=['date_str'])
     except Exception as e:
