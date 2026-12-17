@@ -49,7 +49,7 @@ class _StubExecutor:
     def __init__(self):
         self.closed = []
 
-    def close_position(self, symbol, qty):
+    def close_position(self, symbol, qty, outsideRth=False, signal_price=None):
         self.closed.append((symbol, qty))
         return True
 

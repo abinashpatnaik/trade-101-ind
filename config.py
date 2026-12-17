@@ -138,6 +138,26 @@ class RiskConfig:
     max_entries_per_symbol_per_day: int = field(
         default_factory=lambda: int(os.getenv("MAX_ENTRIES_PER_SYMBOL_PER_DAY", "0"))
     )
+    # Max NEW entries (filled BUYs, all symbols) per session (0 = unlimited).
+    # Phase 0 guardrail (2026-12-17): July 2026 churn (210 round trips,
+    # 63 in one day) was the live account's biggest bleed, while Aug-Sep at
+    # ~37 trips/month (~2/day) were roughly break-even. With measured
+    # expectancy negative, a hard daily ceiling bounds the friction paid
+    # while the strategy is rebuilt. Exits are never blocked by this cap.
+    max_trades_per_day: int = field(
+        default_factory=lambda: int(os.getenv("MAX_TRADES_PER_DAY", "0"))
+    )
+    # Earliest local time (HH:MM in earliest_entry_tz) at which NEW entries
+    # may be taken; "" disables the gate (current behaviour). Phase 0
+    # guardrail: live 09:xx ET entries lost $5.30 over 162 trips while
+    # 10:xx entries were net positive, so US compose sets 10:00
+    # America/New_York. Exits are never blocked by this gate.
+    earliest_entry_time: str = field(
+        default_factory=lambda: os.getenv("EARLIEST_ENTRY_TIME", "")
+    )
+    earliest_entry_tz: str = field(
+        default_factory=lambda: os.getenv("EARLIEST_ENTRY_TZ", "America/New_York")
+    )
     # Fixed-fraction risk cap: max fraction of portfolio value a single trade
     # may LOSE if its initial stop is hit (0 = disabled). Layered as a cap on
     # top of the existing ATR/notional sizing, never a floor — so it can only
@@ -283,6 +303,17 @@ class AgentConfig:
     # entries stay off until the cost model and sizing are corrected.
     no_new_entries: bool = field(
         default_factory=lambda: str(os.getenv("NO_NEW_ENTRIES", "false")).lower() == "true"
+    )
+    # Fail-closed entries (Phase 0 guardrail, 2026-12-17). When true and AI
+    # validation is the primary driver, a missing/failed ML model blocks NEW
+    # entries instead of silently degrading to the classic trend+sentiment
+    # path, and vetting data failures block instead of PASSing. Silent
+    # degradation is how the pipeline ran for months in a configuration
+    # nobody chose (dynamic universe dead, scanner ML never running, buy
+    # gate approving 85/85). Exits are never blocked. Default false keeps
+    # current behaviour; US compose opts in.
+    fail_closed_entries: bool = field(
+        default_factory=lambda: str(os.getenv("FAIL_CLOSED_ENTRIES", "false")).lower() == "true"
     )
 
 
