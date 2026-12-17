@@ -319,6 +319,19 @@ services:
       # Phase 0: vetting data failure / missing ML model BLOCKS instead of
       # PASSing (must match agent-us).
       - FAIL_CLOSED_ENTRIES=${US_FAIL_CLOSED_ENTRIES:-true}
+      # Phase 1 chunk 3 replay parity: the vetting replay runs the live
+      # DecisionEngine, so it needs the SAME Phase 0 gates + risk caps as
+      # agent-us or the screen tests a system that no longer trades.
+      - MAX_ENTRIES_PER_SYMBOL_PER_DAY=${US_MAX_ENTRIES_PER_SYMBOL:-1}
+      - MAX_TRADES_PER_DAY=${US_MAX_TRADES_PER_DAY:-4}
+      - EARLIEST_ENTRY_TIME=${US_EARLIEST_ENTRY_ET:-10:00}
+      - EARLIEST_ENTRY_TZ=America/New_York
+      - MAX_RISK_PER_TRADE_PCT=${US_MAX_RISK_PER_TRADE:-0.0075}
+      - MAX_PORTFOLIO_HEAT_PCT=${US_MAX_PORTFOLIO_HEAT:-0.0225}
+      - HOLD_LOSING_SWING_THRESHOLD=${US_HOLD_LOSING_SWING_THRESHOLD:-0.45}
+      - PYRAMID_ENABLED=${US_PYRAMID_ENABLED:-false}
+      # Fail closed on zero-evidence replays (was PASS on 0 trades).
+      - VETTING_MIN_BACKTEST_TRADES=${US_VETTING_MIN_BACKTEST_TRADES:-1}
 
   strategy-us:
     <<: *agent-base

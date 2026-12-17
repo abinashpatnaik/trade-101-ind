@@ -1,32 +1,62 @@
 """
 agents.backtest_sim
 ===================
-Pure OHLCV replay engine used by the vetting agent's backtest screen.
+OHLCV replay engine used by the vetting agent's backtest screen and the
+research harness. Phase 1 chunk 3 (2026-12-17) made this a parity engine
+rather than an approximation:
 
-Replays historical bars through the SAME entry logic as the live system
-(``DecisionEngine.make_decision`` classic path — trend + sniper gates) and a
-pure reimplementation of ``OrderExecutor.check_exit_conditions``'s exit math
-(hard stop / take profit / ATR profit-lock graduated trailing stop).
+- Entry decisions go through the live ``DecisionEngine.make_decision``
+  with the engine's clock pinned to each bar (``set_replay_now``), so the
+  Phase 0 gates — earliest entry 10:00 ET, churn cap 1/symbol/day, max
+  trades/day, sell cooldown, fail-closed on missing ML — fire in replay
+  exactly as live, and entries are registered against the caps.
+- Exit geometry is ``exit_logic.evaluate_exit`` — THE same function the
+  live OrderExecutor calls. No mirrored math remains here.
+- Exits trigger INTRABAR on bar high/low (live polls ticks; a 5m bar's
+  extremes are the closest replay analogue). Ordering within a bar is
+  conservative, consistent with labels.py: gap-through at the open first,
+  then the adverse extreme (low) before the favourable one (high) when
+  both could fire — a bar that touches both stop and profit-lock arm is
+  scored as the stop.
+- Position sizing/heat come from the decision engine against a real
+  simulated account (``SimParams.account_value``; US default ~$100
+  fractional, matching the live account — not the old synthetic $100k).
+- ML sell path included: a held position is re-decided every bar and a
+  SELL decision goes through ``AIValidator.validate_decision`` (swing
+  model, flat 0.40 bar — the known absolute-threshold veto, reproduced
+  faithfully and documented, NOT redesigned here).
+- Overnight holds mirror trader.close_all_positions: swing confidence
+  >= 0.65 (sentiment discount n/a in replay, sentiment is 0) or the
+  hold-losing carve-out; next session's first bar runs the morning
+  gap check (gap <= -stop_loss_pct vs entry -> MORNING_GAP_STOP).
+- Dynamic per-symbol thresholds: pass ``SimParams.dynamic_thresholds``
+  (vetting's published map) and they are installed on the decision
+  engine for the replay, exactly as the trader installs the bus state.
+  Trained thresholds load from disk inside DecisionEngine as live.
+- Friction: trading_costs round-trip at the simulated notional
+  (US default 0.18%), deducted per trade; overnight trades pay the
+  overnight schedule.
 
-Deliberately broker-free and deterministic:
-- sentiment is fixed at 0.0
-- entries/exits are at bar close
-- one position at a time, flat at each session close (day-trade screening)
-
-Do NOT import order_executor here — it drags broker dependencies. The exit
-math below mirrors order_executor.py::check_exit_conditions and must be kept
-in sync with it (unit tests in tests/test_backtest_sim.py pin the behavior).
+Remaining known gaps (documented, not hidden): single-symbol replay
+(no cross-symbol heat contention / scanner selection), entries fill at
+bar close (live fills intrabar at marketable limit), sentiment fixed
+0.0 (no point-in-time news), swing confidence for overnight/sell uses
+the intraday signal (live uses daily bars), PDT/cash-settlement not
+modelled, broker native stops for whole shares not modelled (software
+exit path only — which is the US fractional live path).
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from config import config
+from config import ACTIVE_MARKET, config
+from exit_logic import ExitParams, ExitState, evaluate_exit, pyramid_step_earned
 from trading_costs import (
     PROFIT_LOCK_ARM_MULTIPLE,
     net_breakeven_pct as _net_be,
@@ -37,19 +67,28 @@ logger = logging.getLogger(__name__)
 
 
 def _representative_notional() -> float:
-    """A typical small-account position: 2× the market's min trade value."""
     return config.wallet.min_trade_value * 2
 
 
 def _default_cost_pct() -> float:
-    """Representative round-trip cost, deducted from every simulated trade."""
     return _rt_cost(_representative_notional(), overnight=False)
 
 
 def _default_breakeven_pct() -> float:
-    """Gain at which an exit nets zero — the profit-lock floor. Fees + one leg
-    of slippage; see trading_costs.net_breakeven_pct."""
     return _net_be(_representative_notional(), overnight=False)
+
+
+def _default_account_value() -> float:
+    """Simulated account size. US mirrors the live ~$100 fractional
+    account (env SIM_ACCOUNT_VALUE overrides); IN keeps a large book so
+    whole-share sizing behaves as before."""
+    env = os.getenv("SIM_ACCOUNT_VALUE")
+    if env:
+        try:
+            return float(env)
+        except ValueError:
+            pass
+    return 100.0 if ACTIVE_MARKET == "US" else 100_000.0
 
 
 @dataclass
@@ -59,25 +98,45 @@ class SimParams:
     take_profit_pct: float = field(default_factory=lambda: config.risk.take_profit_pct)
     profit_lock_threshold: float = field(default_factory=lambda: config.risk.profit_lock_threshold)
     trailing_gap_base: float = field(default_factory=lambda: config.risk.trailing_gap_base)
-    # Deducted from every simulated trade so verdicts are NET of friction.
     round_trip_cost_pct: float = field(default_factory=_default_cost_pct)
-    # Floor for the profit-lock stop AND (×PROFIT_LOCK_ARM_MULTIPLE) the
-    # minimum arm threshold. Separate from round_trip_cost_pct because an exit
-    # decision owes only one leg of slippage, not two.
     net_breakeven_pct: float = field(default_factory=_default_breakeven_pct)
+    # Price friction/break-even per-trade at the simulated notional via
+    # trading_costs (US parity default) instead of the representative
+    # flat values above. IN/tests keep the flat representative values.
+    per_notional_costs: bool = field(
+        default_factory=lambda: ACTIVE_MARKET == "US")
     warmup_bars: int = 50
     max_window_bars: int = 200
-    # Pyramiding — mirrors OrderExecutor.check_pyramid_conditions /
-    # DecisionEngine.size_pyramid_add. Off by default; see config.py's
-    # pyramid_* fields for the full rationale (add to proven winners only,
-    # shrinking size per add, hard cap on adds — the structural opposite of
-    # averaging down past a stop-loss).
     pyramid_enabled: bool = field(default_factory=lambda: config.risk.pyramid_enabled)
     pyramid_step_atr_multiple: float = field(
         default_factory=lambda: config.risk.pyramid_step_atr_multiple)
     pyramid_max_adds: int = field(default_factory=lambda: config.risk.pyramid_max_adds)
     pyramid_add_size_decay: float = field(
         default_factory=lambda: config.risk.pyramid_add_size_decay)
+    # --- Phase 1 chunk 3 parity controls ---
+    account_value: float = field(default_factory=_default_account_value)
+    intrabar_exits: bool = True
+    allow_overnight_hold: bool = field(
+        default_factory=lambda: config.risk.allow_overnight_hold)
+    overnight_swing_threshold: float = 0.65
+    hold_losing_swing_threshold: float = field(
+        default_factory=lambda: config.risk.hold_losing_swing_threshold)
+    morning_gap_stop: bool = True
+    # Install vetting's per-symbol dynamic thresholds for this replay.
+    dynamic_thresholds: Optional[Dict[str, float]] = None
+    # Apply AIValidator.validate_decision (buy re-check + swing sell veto)
+    # when a validator is supplied, as the trader does.
+    ml_sell_validation: bool = True
+
+    def cost_pct(self, notional: float, overnight: bool = False) -> float:
+        if self.per_notional_costs:
+            return _rt_cost(max(notional, 0.0), overnight=overnight)
+        return self.round_trip_cost_pct
+
+    def breakeven_pct(self, notional: float) -> float:
+        if self.per_notional_costs:
+            return _net_be(max(notional, 0.0), overnight=False)
+        return self.net_breakeven_pct
 
 
 @dataclass
@@ -89,6 +148,9 @@ class SimTrade:
     return_pct: float
     exit_reason: str
     add_count: int = 0
+    quantity: float = 0.0
+    pnl: float = 0.0
+    overnight: bool = False
 
 
 @dataclass
@@ -101,9 +163,16 @@ class SimResult:
     trades: List[SimTrade] = field(default_factory=list)
     total_adds: int = 0
     error: Optional[str] = None
-    # Day-model ML confidence at every entry-eligible bar (populated only when
-    # an ai_validator is supplied). Used to calibrate a per-stock buy threshold.
     ml_day_values: List[float] = field(default_factory=list)
+    final_equity: float = 0.0
+    blocked_entries: int = 0
+
+    @property
+    def exit_reason_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for t in self.trades:
+            counts[t.exit_reason] = counts.get(t.exit_reason, 0) + 1
+        return counts
 
 
 @dataclass
@@ -114,16 +183,25 @@ class _Position:
     take_profit_price: float
     initial_trailing_pct: float
     high_water: float
-    # Mirrors OrderExecutor._lock_armed: the profit-lock is a one-way latch.
     lock_armed: bool = False
-    # Pyramiding state — mirrors OrderExecutor.OpenOrder's add_count /
-    # last_add_price. quantity is a relative unit (1.0 at entry, not a real
-    # share count — this sim doesn't model portfolio-level position sizing)
-    # so entry_price stays a straightforward volume-weighted blend on each
-    # add, exactly like the live executor's record_add().
     quantity: float = 1.0
     add_count: int = 0
     last_add_price: float = 0.0
+    entry_date: object = None
+    overnight: bool = False
+    base_quantity: float = 0.0
+
+
+def _exit_params(pos: _Position, params: SimParams) -> ExitParams:
+    notional = pos.entry_price * pos.quantity
+    breakeven = params.breakeven_pct(notional)
+    arm = max(params.profit_lock_threshold,
+              breakeven * PROFIT_LOCK_ARM_MULTIPLE)
+    return ExitParams(
+        trailing_gap_base=params.trailing_gap_base,
+        breakeven_pct=breakeven,
+        arm_pct=arm,
+    )
 
 
 def simulate_exit(
@@ -131,109 +209,102 @@ def simulate_exit(
     current_price: float,
     params: SimParams,
 ) -> Optional[str]:
+    """One tick of exit checking via the shared exit_logic (live parity)."""
+    state = ExitState(
+        entry_price=pos.entry_price,
+        stop_loss_price=pos.stop_loss_price,
+        take_profit_price=pos.take_profit_price,
+        initial_trailing_pct=pos.initial_trailing_pct,
+        high_water=pos.high_water,
+        lock_armed=pos.lock_armed,
+    )
+    ev = evaluate_exit(state, current_price, _exit_params(pos, params))
+    pos.high_water = state.high_water
+    pos.lock_armed = state.lock_armed
+    return ev.reason
+
+
+def simulate_exit_bar(
+    pos: _Position,
+    bar_open: float,
+    bar_high: float,
+    bar_low: float,
+    bar_close: float,
+    params: SimParams,
+) -> Tuple[Optional[str], float]:
+    """Intrabar exit check. Returns (reason, exit_price).
+
+    Conservative ordering (labels.py-consistent): a gap through a level
+    at the open fills at the open; otherwise the adverse extreme (low)
+    is evaluated before the favourable extreme (high) can arm/raise the
+    trail — except the high is first allowed to arm the lock and lift
+    the high-water mark, because live ticks would have seen it; the
+    subsequent low is then tested against the resulting trigger. The
+    one case scored adversely is both-touch of stop vs arm: stop wins,
+    because the low is tested against the pre-bar state first.
     """
-    One bar of exit checking. Mirrors OrderExecutor.check_exit_conditions.
+    # 1. Gap-through at the open (stop side first).
+    if bar_open > 0:
+        reason = simulate_exit(pos, bar_open, params)
+        if reason is not None:
+            return reason, bar_open
+    # 2. Adverse extreme against pre-bar state (stop / armed trail).
+    if bar_low > 0:
+        reason = simulate_exit(pos, bar_low, params)
+        if reason is not None:
+            # Fill at the trigger level if the bar traded through it,
+            # else at the low (gap within bar unknown — conservative).
+            return reason, min(bar_low, _trigger_estimate(pos, params)) \
+                if reason == "TRAILING_STOP" else bar_low
+    # 3. Favourable extreme: arm the lock / raise high-water; a take-profit
+    #    touch fills at the target.
+    if bar_high > 0:
+        reason = simulate_exit(pos, bar_high, params)
+        if reason is not None:
+            fill = pos.take_profit_price if reason == "TAKE_PROFIT" else bar_high
+            return reason, fill
+        # Armed/raised by the high — re-test the low against the new trigger.
+        if bar_low > 0:
+            reason = simulate_exit(pos, bar_low, params)
+            if reason is not None:
+                return reason, bar_low
+    # 4. Close.
+    if bar_close > 0:
+        reason = simulate_exit(pos, bar_close, params)
+        if reason is not None:
+            return reason, bar_close
+    return None, bar_close
 
-    Mutates ``pos.high_water`` exactly like the live tracker: a one-way ratchet,
-    advanced on new highs and never lowered. Also latches ``pos.lock_armed``.
-    Returns 'STOP_LOSS' | 'TAKE_PROFIT' | 'TRAILING_STOP' | None.
-    """
-    if current_price <= 0:
-        return None
 
-    # Advance the high-water mark
-    if current_price > pos.high_water:
-        pos.high_water = current_price
-
-    gain_from_entry = (current_price / pos.entry_price) - 1.0 if pos.entry_price > 0 else 0.0
-    gain_from_high = (pos.high_water / pos.entry_price) - 1.0 if pos.entry_price > 0 else 0.0
-
-    # --- 1. Hard stop loss ---
-    if pos.stop_loss_price > 0 and current_price <= pos.stop_loss_price:
-        return "STOP_LOSS"
-
-    # --- 2. Take profit ---
-    if pos.take_profit_price > 0 and current_price >= pos.take_profit_price:
-        return "TAKE_PROFIT"
-
-    # --- 3. ATR-based profit-lock graduated trailing stop ---
-    atr_gap = pos.initial_trailing_pct if pos.initial_trailing_pct > 0 else 0.0
-    config_gap = params.trailing_gap_base
-    base_gap = max(atr_gap, config_gap) if atr_gap > 0 else config_gap
-
-    # Arm threshold is COST-AWARE and can never sit below net break-even —
-    # arming under it makes the break-even floor the trigger and sells at an
-    # instant net loss. Mirrors trading_costs.profit_lock_arm_pct; params carry
-    # the cost so the sim stays broker-free.
-    breakeven_pct = params.net_breakeven_pct
-    arm_pct = max(params.profit_lock_threshold,
-                  breakeven_pct * PROFIT_LOCK_ARM_MULTIPLE)
-
-    # One-way latch, exactly as the live executor: arming is permanent for the
-    # life of the position. Re-testing the threshold each bar left the trigger
-    # unreachable below ~+1.7% gain-from-high and wiped the high-water mark.
-    if gain_from_entry >= arm_pct:
-        pos.lock_armed = True
-
-    if pos.lock_armed:
-        if gain_from_high >= 0.03:
-            trail_gap = base_gap * 0.33
-        elif gain_from_high >= 0.02:
-            trail_gap = base_gap * 0.50
-        elif gain_from_high >= 0.01:
-            trail_gap = base_gap * 0.67
-        elif gain_from_high >= 0.005:
-            trail_gap = base_gap * 0.83
-        else:
-            trail_gap = base_gap
-
-        trigger = pos.high_water * (1.0 - trail_gap)
-        # Never let the trailing stop go below NET break-even, mirroring the
-        # live executor. Uses net_breakeven_pct (fees + ONE leg of slippage),
-        # not the full round trip — entry slippage is already in entry_price.
-        trigger = max(trigger, pos.entry_price * (1.0 + breakeven_pct))
-
-        if current_price <= trigger:
-            return "TRAILING_STOP" if current_price >= pos.entry_price else "STOP_LOSS"
-    # No `else` lowering high_water — see the ratchet note in the docstring.
-
-    return None
+def _trigger_estimate(pos: _Position, params: SimParams) -> float:
+    return pos.entry_price * (1.0 + params.breakeven_pct(
+        pos.entry_price * pos.quantity))
 
 
 def simulate_pyramid_check(pos: _Position, current_price: float,
                            params: SimParams) -> Optional[float]:
-    """
-    Mirrors OrderExecutor.check_pyramid_conditions + the shrinking-size half
-    of DecisionEngine.size_pyramid_add. Returns the add quantity (in the same
-    relative units as pos.quantity, starting at 1.0) if this bar earns the
-    next pyramid step, else None.
-
-    Deliberately does NOT mirror the portfolio-heat-budget half of
-    size_pyramid_add — this replay is single-position-at-a-time by design
-    (see the module docstring), so there is no multi-position heat budget to
-    model. What matters for parity here is the SHAPE: add only to an armed
-    (proven) position, step spacing from the position's own ATR gap, each
-    add smaller than the last, hard cap on total adds.
-    """
-    if not params.pyramid_enabled or current_price <= 0:
+    """Relative add size (decay**(adds+1) of the base unit) if the next
+    pyramid step is earned. Step geometry is exit_logic's, shared live."""
+    if not params.pyramid_enabled:
         return None
-    if not pos.lock_armed:
-        return None
-    if pos.add_count >= params.pyramid_max_adds:
-        return None
-    atr_gap_pct = pos.initial_trailing_pct if pos.initial_trailing_pct > 0 else params.trailing_gap_base
-    step = pos.entry_price * atr_gap_pct * params.pyramid_step_atr_multiple
-    if step <= 0:
-        return None
-    reference = pos.last_add_price if pos.last_add_price > 0 else pos.entry_price
-    if current_price < reference + step:
+    earned = pyramid_step_earned(
+        lock_armed=pos.lock_armed,
+        add_count=pos.add_count,
+        max_adds=params.pyramid_max_adds,
+        entry_price=pos.entry_price,
+        last_add_price=pos.last_add_price,
+        initial_trailing_pct=pos.initial_trailing_pct,
+        trailing_gap_base=params.trailing_gap_base,
+        step_atr_multiple=params.pyramid_step_atr_multiple,
+        current_price=current_price,
+    )
+    if not earned:
         return None
     return params.pyramid_add_size_decay ** (pos.add_count + 1)
 
 
 def simulate_add(pos: _Position, add_price: float, add_quantity: float) -> None:
-    """Mirrors OrderExecutor.record_add: volume-weighted entry-price blend,
-    advance add_count and last_add_price for the next step."""
+    """Mirrors OrderExecutor.record_add: volume-weighted entry blend."""
     if add_quantity <= 0 or add_price <= 0:
         return
     total_qty = pos.quantity + add_quantity
@@ -247,8 +318,17 @@ def simulate_add(pos: _Position, add_price: float, add_quantity: float) -> None:
     pos.last_add_price = add_price
 
 
-def _entry_levels(price: float, atr: float, params: SimParams) -> Tuple[float, float, float]:
-    """Stop/target/trailing levels exactly as DecisionEngine computes on BUY."""
+def _entry_levels(price: float, atr: float, params: SimParams,
+                  decision=None) -> Tuple[float, float, float]:
+    """Stop/target/trailing levels. Prefer the decision's own levels (the
+    live BUY carries them); fall back to the same formulas."""
+    if decision is not None and getattr(decision, "stop_loss_price", 0):
+        trail = float(getattr(decision, "trailing_stop_pct", 0.0) or 0.0)
+        if trail <= 0:
+            atr_pct = (atr * 2.0) / price if price > 0 else 0.025
+            trail = max(0.01, min(0.04, atr_pct))
+        return (float(decision.stop_loss_price),
+                float(decision.take_profit_price), trail)
     atr_pct = (atr * 2.0) / price if price > 0 else 0.025
     dynamic_stop_pct = max(params.stop_loss_pct, min(0.05, atr_pct))
     stop_loss_price = round(price * (1.0 - dynamic_stop_pct), 4)
@@ -265,142 +345,267 @@ def replay(
     params: Optional[SimParams] = None,
     ai_validator=None,
 ) -> SimResult:
-    """
-    Replay OHLCV bars through entry logic + exit math.
-
-    ``df`` must have OHLCV columns (Open/High/Low/Close/Volume) and a
-    DatetimeIndex (5m bars expected). ``decision_engine`` /``trend_engine``
-    are live instances — the decision engine's current strategy directive
-    (if any) is honored automatically.
-
-    ``ai_validator``: when supplied (and its models are loaded), each bar's
-    entry decision is scored with the SAME ML model the live system uses, so
-    the screen tests the live ML-driven path instead of the classic trend path.
-    When None (or models unavailable) ML confidence is 0.0 → classic path,
-    preserving the original deterministic behavior.
-    """
+    """Replay OHLCV bars through the live entry/exit path (see module doc)."""
     params = params or SimParams()
-    result = SimResult(symbol=symbol)
+    result = SimResult(symbol=symbol, final_equity=params.account_value)
 
     if df is None or df.empty or len(df) <= params.warmup_bars:
         result.error = "insufficient data"
         return result
 
-    # Synthetic portfolio: entries only need capacity/afford checks to pass.
-    sim_portfolio = {
-        "portfolio_value": 100_000.0,
-        "available_funds": 100_000.0,
-        "open_positions": {},
-    }
-
+    cash = float(params.account_value)
     position: Optional[_Position] = None
     dates = df.index.date
 
+    prev_dynamic = getattr(decision_engine, "_dynamic_thresholds", {})
+    # Each replay is an independent screen: snapshot the live gate state
+    # (churn counters, cooldowns) and restore it afterwards, so replaying
+    # symbol B's history is not blocked by symbol A's simulated entries.
+    # Cross-symbol contention for the daily cap is therefore NOT modelled
+    # (documented gap); within one replay the caps fire exactly as live.
+    _gate_state = (
+        dict(getattr(decision_engine, "_entries_today", {}) or {}),
+        getattr(decision_engine, "_entries_date", None),
+        dict(getattr(decision_engine, "_sell_cooldowns", {}) or {}),
+    )
+    if hasattr(decision_engine, "_entries_today"):
+        decision_engine._entries_today = {}
+        decision_engine._entries_date = None
+    if hasattr(decision_engine, "_sell_cooldowns"):
+        decision_engine._sell_cooldowns = {}
+    if params.dynamic_thresholds is not None and hasattr(
+            decision_engine, "set_dynamic_thresholds"):
+        decision_engine.set_dynamic_thresholds(params.dynamic_thresholds)
+
+    def _portfolio(price: float) -> Dict:
+        open_positions = {}
+        equity = cash
+        if position is not None:
+            mv = position.quantity * price
+            equity += mv
+            open_positions[symbol] = {
+                "quantity": position.quantity,
+                "avg_cost": position.entry_price,
+                "market_value": mv,
+            }
+        return {
+            "portfolio_value": equity,
+            "available_funds": cash,
+            "open_positions": open_positions,
+        }
+
     def _close_position(pos: _Position, ts, price: float, reason: str) -> None:
-        ret = ((price / pos.entry_price) - 1.0) * 100.0 if pos.entry_price > 0 else 0.0
-        # Net of estimated round-trip friction — a gross win smaller than
-        # costs is a loss and must count as one. round_trip_cost_pct already
-        # covers the ONE buy leg + ONE sell leg a non-pyramided trade takes;
-        # each pyramid add is its own extra BUY order with its own real
-        # commission/tax, approximated here as one extra half-round-trip
-        # (one leg) of friction per add — an approximation consistent with
-        # this module's existing "representative flat cost" model, not a
-        # precise per-leg fee audit.
-        cost_pct = params.round_trip_cost_pct + (params.round_trip_cost_pct * 0.5 * pos.add_count)
-        ret -= cost_pct * 100.0
-        result.trades.append(
-            SimTrade(
-                entry_ts=str(pos.entry_ts),
-                exit_ts=str(ts),
-                entry_price=pos.entry_price,
-                exit_price=price,
-                return_pct=ret,
-                exit_reason=reason,
-                add_count=pos.add_count,
-            )
-        )
+        nonlocal cash
+        notional = pos.entry_price * pos.quantity
+        cost_pct = params.cost_pct(notional, overnight=pos.overnight)
+        cost_pct += cost_pct * 0.5 * pos.add_count
+        gross_pct = ((price / pos.entry_price) - 1.0) * 100.0 if pos.entry_price > 0 else 0.0
+        ret = gross_pct - cost_pct * 100.0
+        pnl = pos.quantity * (price - pos.entry_price) - cost_pct * notional
+        cash += pos.quantity * price - cost_pct * notional
+        result.trades.append(SimTrade(
+            entry_ts=str(pos.entry_ts), exit_ts=str(ts),
+            entry_price=pos.entry_price, exit_price=price,
+            return_pct=ret, exit_reason=reason, add_count=pos.add_count,
+            quantity=pos.quantity, pnl=pnl, overnight=pos.overnight,
+        ))
         result.n_trades += 1
         result.total_adds += pos.add_count
         if ret > 0:
             result.wins += 1
         result.total_return_pct += ret
+        # Live registers a sell cooldown after every close.
+        if hasattr(decision_engine, "register_cooldown"):
+            decision_engine.register_cooldown(symbol, is_loss=(pnl < 0))
 
-    for i in range(params.warmup_bars, len(df)):
-        ts = df.index[i]
-        price = float(df["Close"].iloc[i])
-        if price <= 0:
-            continue
+    try:
+        for i in range(params.warmup_bars, len(df)):
+            ts = df.index[i]
+            if hasattr(decision_engine, "set_replay_now"):
+                decision_engine.set_replay_now(
+                    ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else ts)
+            bar_open = float(df["Open"].iloc[i]) if "Open" in df else float(df["Close"].iloc[i])
+            bar_high = float(df["High"].iloc[i]) if "High" in df else float(df["Close"].iloc[i])
+            bar_low = float(df["Low"].iloc[i]) if "Low" in df else float(df["Close"].iloc[i])
+            price = float(df["Close"].iloc[i])
+            if price <= 0:
+                continue
+            is_first_bar_of_session = i == 0 or dates[i - 1] != dates[i]
+            is_last_bar_of_session = (i == len(df) - 1) or (dates[i + 1] != dates[i])
 
-        is_last_bar_of_session = (i == len(df) - 1) or (dates[i + 1] != dates[i])
+            if position is not None:
+                # Morning gap check for overnight holds (trader parity):
+                # gap vs ENTRY cost, flat stop_loss_pct, at the open.
+                if (position.overnight and is_first_bar_of_session
+                        and params.morning_gap_stop and bar_open > 0
+                        and position.entry_price > 0
+                        and (bar_open - position.entry_price) / position.entry_price
+                        <= -params.stop_loss_pct):
+                    _close_position(position, ts, bar_open, "MORNING_GAP_STOP")
+                    position = None
+                    continue
+
+                if params.intrabar_exits:
+                    reason, exit_price = simulate_exit_bar(
+                        position, bar_open, bar_high, bar_low, price, params)
+                else:
+                    reason = simulate_exit(position, price, params)
+                    exit_price = price
+                if reason is not None:
+                    _close_position(position, ts, exit_price, reason)
+                    position = None
+                    continue
+
+                # ML/classic SELL path (trader parity): re-decide the held
+                # position; a SELL must survive validate_decision's swing
+                # veto (flat 0.40 — known absolute-threshold issue,
+                # reproduced, not redesigned).
+                window = df.iloc[max(0, i - params.max_window_bars): i + 1]
+                try:
+                    signal = trend_engine.analyse(symbol, window)
+                except Exception:
+                    signal = None
+                if signal is not None:
+                    ml_day = ml_swing = 0.0
+                    if ai_validator is not None:
+                        ml_day = ai_validator.get_ml_confidence(signal, 0.0, "day")
+                        ml_swing = ai_validator.get_ml_confidence(signal, 0.0, "swing")
+                    decision = decision_engine.make_decision(
+                        symbol=symbol, trend_signal=signal,
+                        sentiment_score=0.0, current_price=price,
+                        portfolio=_portfolio(price),
+                        ml_confidence_day=ml_day, ml_confidence_swing=ml_swing,
+                    )
+                    if (decision.action == "SELL" and ai_validator is not None
+                            and params.ml_sell_validation
+                            and hasattr(ai_validator, "validate_decision")):
+                        decision = ai_validator.validate_decision(
+                            symbol=symbol, trend_signal_day=signal,
+                            trend_signal_swing=signal, sentiment_score=0.0,
+                            decision=decision,
+                            buy_threshold=decision_engine.get_ml_buy_threshold(
+                                symbol, is_swing=False)
+                            if hasattr(decision_engine, "get_ml_buy_threshold") else 0.60,
+                            record_log=False,
+                        )
+                    if decision.action == "SELL":
+                        _close_position(position, ts, price, "SELL_SIGNAL")
+                        position = None
+                        continue
+                    # Stash swing confidence for the EOD hold decision.
+                    position_swing_conf = ml_swing
+                else:
+                    position_swing_conf = 0.0
+
+                if is_last_bar_of_session:
+                    is_losing = price < position.entry_price
+                    hold = False
+                    if params.allow_overnight_hold and \
+                            position_swing_conf >= params.overnight_swing_threshold:
+                        hold = True
+                    elif (is_losing and params.hold_losing_swing_threshold > 0
+                            and position_swing_conf
+                            >= params.hold_losing_swing_threshold):
+                        hold = True
+                    if hold and i != len(df) - 1:
+                        position.overnight = True
+                        continue
+                    _close_position(position, ts, price, "EOD")
+                    position = None
+                    continue
+
+                add_rel = simulate_pyramid_check(position, price, params)
+                if add_rel is not None:
+                    base = position.base_quantity or position.quantity
+                    add_qty = add_rel * base
+                    if cash >= add_qty * price:
+                        cash -= add_qty * price
+                        simulate_add(position, price, add_qty)
+                continue
+
+            # --- No position: entry evaluation (never on session's last bar)
+            if is_last_bar_of_session:
+                continue
+            window = df.iloc[max(0, i - params.max_window_bars): i + 1]
+            try:
+                signal = trend_engine.analyse(symbol, window)
+            except Exception as exc:
+                logger.debug("replay(%s): analyse failed at %s: %s", symbol, ts, exc)
+                continue
+            if signal is None:
+                continue
+
+            if ai_validator is not None:
+                ml_day = ai_validator.get_ml_confidence(signal, 0.0, "day")
+                ml_swing = ai_validator.get_ml_confidence(signal, 0.0, "swing")
+                result.ml_day_values.append(ml_day)
+            else:
+                ml_day = ml_swing = 0.0
+
+            decision = decision_engine.make_decision(
+                symbol=symbol, trend_signal=signal, sentiment_score=0.0,
+                current_price=price, portfolio=_portfolio(price),
+                ml_confidence_day=ml_day, ml_confidence_swing=ml_swing,
+            )
+            if decision.action == "BUY" and ai_validator is not None \
+                    and params.ml_sell_validation \
+                    and hasattr(ai_validator, "validate_decision"):
+                decision = ai_validator.validate_decision(
+                    symbol=symbol, trend_signal_day=signal,
+                    trend_signal_swing=signal, sentiment_score=0.0,
+                    decision=decision,
+                    buy_threshold=decision_engine.get_ml_buy_threshold(
+                        symbol, is_swing=False)
+                    if hasattr(decision_engine, "get_ml_buy_threshold") else 0.60,
+                    record_log=False,
+                )
+            if decision.action != "BUY":
+                if "blocked" in (decision.reason or "").lower() or \
+                        "cap" in (decision.reason or "").lower() or \
+                        "deferred" in (decision.reason or "").lower() or \
+                        "cooldown" in (decision.reason or "").lower() or \
+                        "fail-closed" in (decision.reason or "").lower():
+                    result.blocked_entries += 1
+                continue
+
+            quantity = float(getattr(decision, "quantity", 0) or 0)
+            if quantity <= 0:
+                continue
+            if quantity * price > cash:
+                quantity = cash / price if price > 0 else 0.0
+            if quantity <= 0:
+                continue
+            stop, target, trail = _entry_levels(
+                price, float(signal.atr), params, decision)
+            cash -= quantity * price
+            position = _Position(
+                entry_ts=str(ts), entry_price=price,
+                stop_loss_price=stop, take_profit_price=target,
+                initial_trailing_pct=trail, high_water=price,
+                quantity=quantity, last_add_price=price,
+                entry_date=dates[i], base_quantity=quantity,
+            )
+            # Live registers the fill against churn/daily caps.
+            if hasattr(decision_engine, "register_entry"):
+                decision_engine.register_entry(symbol)
 
         if position is not None:
-            reason = simulate_exit(position, price, params)
-            if reason is None and is_last_bar_of_session:
-                reason = "EOD"
-            if reason is not None:
-                _close_position(position, ts, price, reason)
-                position = None
-                continue
-            # No exit this bar — see if this position has earned its next
-            # pyramid add (no-op unless params.pyramid_enabled).
-            add_qty = simulate_pyramid_check(position, price, params)
-            if add_qty is not None:
-                simulate_add(position, price, add_qty)
-            continue
+            _close_position(position, df.index[-1],
+                            float(df["Close"].iloc[-1]), "EOD")
+            position = None
+    finally:
+        if hasattr(decision_engine, "set_replay_now"):
+            decision_engine.set_replay_now(None)
+        if params.dynamic_thresholds is not None and hasattr(
+                decision_engine, "set_dynamic_thresholds"):
+            decision_engine.set_dynamic_thresholds(prev_dynamic)
+        if hasattr(decision_engine, "_entries_today"):
+            decision_engine._entries_today = _gate_state[0]
+            decision_engine._entries_date = _gate_state[1]
+        if hasattr(decision_engine, "_sell_cooldowns"):
+            decision_engine._sell_cooldowns = _gate_state[2]
 
-        # No position — evaluate entry (never enter on the session's last bar)
-        if is_last_bar_of_session:
-            continue
-
-        window_start = max(0, i - params.max_window_bars)
-        window = df.iloc[window_start: i + 1]
-        try:
-            signal = trend_engine.analyse(symbol, window)
-        except Exception as exc:
-            logger.debug("replay(%s): analyse failed at %s: %s", symbol, ts, exc)
-            continue
-        if signal is None:
-            continue
-
-        # Score the bar with the live ML model when available, so the screen
-        # matches the live AI-driven entry path. Sentiment stays 0.0 (no
-        # point-in-time historical news in a replay). Falls back to 0.0 (classic
-        # path) when no validator/model is present.
-        if ai_validator is not None:
-            ml_day = ai_validator.get_ml_confidence(signal, 0.0, "day")
-            ml_swing = ai_validator.get_ml_confidence(signal, 0.0, "swing")
-            result.ml_day_values.append(ml_day)
-        else:
-            ml_day = ml_swing = 0.0
-
-        decision = decision_engine.make_decision(
-            symbol=symbol,
-            trend_signal=signal,
-            sentiment_score=0.0,      # deterministic — no live news in a replay
-            current_price=price,
-            portfolio=sim_portfolio,
-            ml_confidence_day=ml_day,
-            ml_confidence_swing=ml_swing,
-        )
-        if decision.action != "BUY":
-            continue
-
-        stop, target, trail = _entry_levels(price, float(signal.atr), params)
-        position = _Position(
-            entry_ts=str(ts),
-            entry_price=price,
-            stop_loss_price=stop,
-            take_profit_price=target,
-            initial_trailing_pct=trail,
-            high_water=price,
-            last_add_price=price,
-        )
-
-    # Safety: close anything left open at the final bar
-    if position is not None:
-        _close_position(position, df.index[-1], float(df["Close"].iloc[-1]), "EOD")
-        position = None
-
+    result.final_equity = cash
     if result.n_trades:
         result.avg_return_pct = result.total_return_pct / result.n_trades
     return result
@@ -410,17 +615,17 @@ def verdict(result: SimResult, ev_threshold_pct: float = 0.0, min_trades: int = 
     """
     'FAIL' (block the symbol) when the replay demonstrably fails the screen.
 
-    - Data errors are always neutral PASSes (never block on missing data).
-    - A symbol that traded is blocked when its net EV is below the threshold.
-    - When ``min_trades`` > 0, a symbol that produced FEWER than ``min_trades``
-      backtest trades is also blocked: with too little evidence we decline to
-      approve rather than passing on absence of evidence. ``min_trades`` = 0
-      preserves the original "zero trades is a neutral PASS" behavior.
+    - Data errors are always neutral PASSes (never block on missing data)
+      UNLESS min_trades > 0: with a minimum-evidence requirement, an error
+      is also insufficient evidence and blocks (fail closed).
+    - A symbol that traded is blocked when its net EV is below threshold.
+    - Fewer than min_trades trades blocks: absence of evidence is not
+      approval.
     """
+    if min_trades > 0 and result.n_trades < min_trades:
+        return "FAIL"
     if result.error is not None:
         return "PASS"
     if result.n_trades >= 1 and result.total_return_pct < ev_threshold_pct:
-        return "FAIL"
-    if min_trades > 0 and result.n_trades < min_trades:
         return "FAIL"
     return "PASS"

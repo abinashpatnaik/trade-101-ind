@@ -139,6 +139,12 @@ class DecisionEngine:
         # from each nominated symbol's own recent ML-confidence distribution).
         # Takes priority over the trained per-symbol / _GLOBAL_ thresholds.
         self._dynamic_thresholds: Dict[str, float] = {}
+        # Replay clock (Phase 1 chunk 3): when set, every wall-clock gate
+        # (earliest-entry, churn day roll, sell cooldown) reads THIS time
+        # instead of the real clock, so agents.backtest_sim can replay
+        # historical bars through the exact live gates. None (the live
+        # default) = real wall clock, behaviour unchanged.
+        self._replay_now: Optional[datetime] = None
 
         self.ml_thresholds: Dict[str, Dict[str, float]] = {"day": {}, "swing": {}}
         self._thresholds_mtime: Dict[str, float] = {"day": 0.0, "swing": 0.0}
@@ -166,6 +172,35 @@ class DecisionEngine:
         if self._directive:
             logger.info("Strategy directive cleared — reverting to config defaults.")
         self._directive = {}
+
+    def set_replay_now(self, now: Optional[datetime]) -> None:
+        """Pin the engine's clock to a replay bar time (None = live clock).
+
+        Naive datetimes are read as market-local wall time. The simulator
+        sets this before every bar and clears it when the replay ends.
+        """
+        self._replay_now = now
+
+    def _now(self, tz=None) -> datetime:
+        if self._replay_now is None:
+            return datetime.now(tz)
+        now = self._replay_now
+        if tz is not None:
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=tz)
+            else:
+                now = now.astimezone(tz)
+        return now
+
+    def _epoch(self) -> float:
+        if self._replay_now is None:
+            return time.time()
+        now = self._replay_now
+        if now.tzinfo is None:
+            # Naive = market-local; epoch only needs internal consistency
+            # for cooldown arithmetic within the replay.
+            return now.replace(tzinfo=ZoneInfo(config.market.timezone)).timestamp()
+        return now.timestamp()
 
     def set_dynamic_thresholds(self, thresholds: Dict[str, float]) -> None:
         """Per-stock buy thresholds from the vetting agent (symbol → threshold).
@@ -249,7 +284,7 @@ class DecisionEngine:
 
     def _roll_entry_day(self) -> None:
         """Clear the per-symbol entry counters when the local date changes."""
-        today = datetime.now().date()
+        today = self._now().date()
         if self._entries_date != today:
             self._entries_date = today
             self._entries_today = {}
@@ -298,7 +333,7 @@ class DecisionEngine:
                 "disabled.", raw, exc,
             )
             return None
-        now_local = datetime.now(tz)
+        now_local = self._now(tz)
         if now_local.time() < earliest:
             return (
                 f"before earliest entry time {raw} {tz.key} "
@@ -313,7 +348,7 @@ class DecisionEngine:
         5 mins for profits to prevent immediate whipsaw rebuying on the same candle.
         """
         cooldown_duration = self._cooldown_seconds if is_loss else 300  # 5 mins
-        self._sell_cooldowns[symbol] = time.time() + cooldown_duration
+        self._sell_cooldowns[symbol] = self._epoch() + cooldown_duration
         logger.info("Registered %.1f min cooldown for %s (is_loss=%s).", cooldown_duration / 60, symbol, is_loss)
 
     # ------------------------------------------------------------------
@@ -864,8 +899,8 @@ class DecisionEngine:
 
             # --- Cooldown check: don't re-buy a stock we just sold at a loss ---
             cooldown_until = self._sell_cooldowns.get(symbol, 0)
-            if time.time() < cooldown_until:
-                remaining_min = (cooldown_until - time.time()) / 60
+            if self._epoch() < cooldown_until:
+                remaining_min = (cooldown_until - self._epoch()) / 60
                 logger.info(
                     "BUY blocked for %s — cooldown active (%.0f min remaining)",
                     symbol, remaining_min,
@@ -1174,7 +1209,7 @@ class DecisionEngine:
 
             # Record cooldown if selling at a loss
             if current_price < avg_cost:
-                self._sell_cooldowns[symbol] = time.time() + self._cooldown_seconds
+                self._sell_cooldowns[symbol] = self._epoch() + self._cooldown_seconds
                 logger.info(
                     "Cooldown activated for %s: blocked from re-buying for %d minutes",
                     symbol, self._cooldown_seconds // 60,
