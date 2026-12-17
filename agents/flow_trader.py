@@ -26,6 +26,11 @@ DESIGN RULES (each is load-bearing):
   * The intraday trader must ignore the position: ALPACA_IGNORE_SYMBOLS=TLT
     keeps it out of position adoption, exit management and the EOD flatten.
   * Idempotent via a state file — restarts must not double-enter.
+  * Broker is truth on startup: state is reconciled against the actual
+    broker position (adopt orphans, clear vanished positions, trust broker
+    qty on mismatch) so a lost/corrupt state file can never orphan a
+    position or double-enter. Entries are blocked until reconciliation
+    succeeds.
 
 Trades are recorded in the trades DB (exit_reason FLOW_ENTRY/FLOW_EXIT) so the
 dashboard's net accounting includes them.
@@ -81,12 +86,20 @@ class FlowState:
     holding_qty: float = 0.0
     entered_month: str = ""       # "YYYY-MM" of the last entry
     exited_month: str = ""        # "YYYY-MM" of the last exit
+    entry_avg_cost: float = 0.0   # avg fill price of the open position
+
+    def __post_init__(self):
+        # tolerate state files written before a field existed / extra keys
+        self.holding_qty = float(self.holding_qty or 0.0)
+        self.entry_avg_cost = float(self.entry_avg_cost or 0.0)
 
     @classmethod
     def load(cls, path: str = _STATE_PATH) -> "FlowState":
         try:
             with open(path) as fh:
-                return cls(**json.load(fh))
+                raw = json.load(fh)
+            known = {f for f in cls.__dataclass_fields__}
+            return cls(**{k: v for k, v in raw.items() if k in known})
         except Exception:
             return cls()
 
@@ -149,6 +162,7 @@ class FlowTraderAgent(BaseAgent):
         self.db = TradingDB()
         self.cal = mcal.get_calendar(self.config.market.calendar)
         self.state = FlowState.load()
+        self._reconciled = self._reconcile()
         self._log_next_dates()
 
     def _log_next_dates(self) -> None:
@@ -173,14 +187,128 @@ class FlowTraderAgent(BaseAgent):
         today = datetime.now(self.session._tz).date()
         days = month_days(self.cal, today.year, today.month)
         entry_day, exit_day = entry_exit_days(days)
+        if not getattr(self, "_reconciled", False):
+            self._reconciled = self._reconcile()
         action = decide(today, self.state, entry_day, exit_day)
+        if action == "ENTER" and not self._reconciled:
+            self.logger.error("ENTER blocked — broker reconciliation has not "
+                              "succeeded; refusing to risk a double entry.")
+            return
         if action == "ENTER":
             self._enter(today)
         elif action == "EXIT":
             self._exit(today)
 
+    # ------------------------------------------------------- reconciliation
+    def _broker_position(self):
+        """(qty, avg_cost) for FLOW_SYMBOL from the broker, or None on error.
+
+        include_ignored=True: broker truth must not depend on whether this
+        container happens to set ALPACA_IGNORE_SYMBOLS.
+        """
+        try:
+            positions = self.broker.get_positions(include_ignored=True)
+        except TypeError:                      # older connector signature
+            positions = self.broker.get_positions()
+        if positions is None:
+            return None
+        pos = positions.get(FLOW_SYMBOL, {})
+        return float(pos.get("quantity", 0.0)), float(pos.get("avg_cost", 0.0))
+
+    def _reconcile(self, today: Optional[date] = None) -> bool:
+        """Reconcile saved state against the broker position. Broker wins.
+
+        Policy (never double-enter, never orphan silently):
+          * broker holds, state flat  -> ADOPT broker qty/cost. If today is
+            inside this month's [entry_day, exit_day) window, treat it as
+            this month's entry and hold to the exit day; otherwise mark it
+            as a prior-month orphan so decide() exits it next tick.
+          * state holds, broker flat  -> position vanished (manual sell /
+            liquidation): clear state, log loudly, never try to sell air.
+          * both hold, qty differs    -> trust broker qty/cost, log loudly.
+          * broker unreachable        -> keep state, return False; entries
+            stay blocked until a reconcile succeeds.
+        Returns True when state now matches the broker.
+        """
+        bp = self._broker_position()
+        if bp is None:
+            self.logger.error("RECONCILE FAILED — broker positions unavailable; "
+                              "keeping saved state (holding=%.4f), entries blocked.",
+                              self.state.holding_qty)
+            return False
+        broker_qty, broker_avg = bp
+        today = today or datetime.now(self.session._tz).date()
+        month_key = f"{today.year:04d}-{today.month:02d}"
+        st = self.state
+        if broker_qty > 0 and st.holding_qty <= 0:
+            days = month_days(self.cal, today.year, today.month)
+            entry_day, exit_day = entry_exit_days(days)
+            in_window = (entry_day is not None and exit_day is not None
+                         and entry_day <= today < exit_day)
+            st.holding_qty = broker_qty
+            st.entry_avg_cost = broker_avg
+            st.entered_month = month_key if in_window else ""
+            st.save(getattr(self, "_state_path", _STATE_PATH))
+            self.logger.error(
+                "RECONCILE: adopted orphaned broker position %s x%.4f @ %.2f "
+                "(state was flat). %s", FLOW_SYMBOL, broker_qty, broker_avg,
+                "Inside flow window — holding to exit day." if in_window
+                else "Outside flow window — will EXIT next tick.")
+        elif broker_qty <= 0 and st.holding_qty > 0:
+            self.logger.error(
+                "RECONCILE: state held %s x%.4f but broker is flat — position "
+                "vanished (manual sell/liquidation?). Clearing state.",
+                FLOW_SYMBOL, st.holding_qty)
+            st.holding_qty = 0.0
+            st.entry_avg_cost = 0.0
+            st.exited_month = month_key
+            st.save(getattr(self, "_state_path", _STATE_PATH))
+        elif broker_qty > 0 and abs(broker_qty - st.holding_qty) > 1e-9:
+            self.logger.error(
+                "RECONCILE: qty mismatch for %s — state %.4f vs broker %.4f; "
+                "trusting broker.", FLOW_SYMBOL, st.holding_qty, broker_qty)
+            st.holding_qty = broker_qty
+            if broker_avg > 0:
+                st.entry_avg_cost = broker_avg
+            st.save(getattr(self, "_state_path", _STATE_PATH))
+        else:
+            self.logger.info("Reconciled with broker: %s holding=%.4f.",
+                             FLOW_SYMBOL, st.holding_qty)
+        return True
+
+    def _fill(self, order_id: str):
+        """(filled_qty, avg_price) or None, tolerating older connectors."""
+        if hasattr(self.broker, "get_order_fill"):
+            return self.broker.get_order_fill(order_id)
+        price = self.broker.get_order_fill_price(order_id)
+        return (None, price) if price else None
+
+    def _log_slippage(self, side: str, reference: float, fill: float) -> None:
+        """Fill vs reference quote at order time — measures the pre-close
+        execution cost the close-to-close backtest assumes away. (The day's
+        official close is not known at order time; reference-quote slippage
+        is the measurable live quantity.)"""
+        if reference and reference > 0 and fill and fill > 0:
+            bps = (fill - reference) / reference * 1e4
+            self.logger.info(
+                "FLOW %s slippage vs reference: fill=%.4f reference=%.4f "
+                "diff=%+.1f bps (%s)", side, fill, reference, bps,
+                "cost" if (side == "BUY") == (bps > 0) else "favourable")
+
     # ------------------------------------------------------------- orders
     def _enter(self, today: date) -> None:
+        # Never double-enter: if the broker already holds the symbol (state
+        # lost, manual buy), adopt it via reconciliation instead of adding.
+        bp = self._broker_position()
+        if bp is None:
+            self.logger.error("ENTER aborted — broker position unknown.")
+            return
+        if bp[0] > 0:
+            self.logger.error("ENTER aborted — broker already holds %s x%.4f; "
+                              "reconciling instead of double-entering.",
+                              FLOW_SYMBOL, bp[0])
+            self._reconciled = self._reconcile(today)
+            return
         summary = self.broker.get_account_summary() or {}
         nav = float(summary.get("NetLiquidation") or 0.0)
         cash = float(summary.get("AvailableFunds") or 0.0)
@@ -199,32 +327,89 @@ class FlowTraderAgent(BaseAgent):
         if not order_id:
             self.logger.error("ENTER order failed for %s x%.4f.", FLOW_SYMBOL, qty)
             return
-        fill = self.broker.get_order_fill_price(order_id) or price
-        self.state.holding_qty = qty
+        fill_info = self._fill(order_id)
+        if fill_info and fill_info[0]:
+            filled_qty, fill = float(fill_info[0]), float(fill_info[1])
+        else:
+            # Fill unknown: derive from broker position; last resort assume
+            # intended qty (loudly) so the position is never orphaned, and
+            # mark entered so we cannot double-enter next tick.
+            bp = self._broker_position()
+            filled_qty = bp[0] if bp and bp[0] > 0 else qty
+            fill = (fill_info[1] if fill_info and fill_info[1] else price)
+            self.logger.error("ENTER fill unconfirmed for order %s — recording "
+                              "qty=%.4f from %s; will reconcile on restart.",
+                              order_id, filled_qty,
+                              "broker position" if bp and bp[0] > 0 else "intended qty")
+        if filled_qty < qty:
+            self.logger.warning("ENTER partial fill: %.4f of %.4f %s.",
+                                filled_qty, qty, FLOW_SYMBOL)
+        self.state.holding_qty = filled_qty
+        self.state.entry_avg_cost = fill
         self.state.entered_month = f"{today.year:04d}-{today.month:02d}"
-        self.state.save()
-        self._record(today, "BUY", qty, fill, "FLOW_ENTRY", pnl=0.0)
+        self.state.save(getattr(self, "_state_path", _STATE_PATH))
+        self._record(today, "BUY", filled_qty, fill, "FLOW_ENTRY", pnl=0.0)
+        self._log_slippage("BUY", price, fill)
         self.logger.info("FLOW ENTER: %s x%.4f @ %.2f (%.0f%% of NAV %.2f)",
-                         FLOW_SYMBOL, qty, fill, FLOW_ALLOC_PCT * 100, nav)
+                         FLOW_SYMBOL, filled_qty, fill, FLOW_ALLOC_PCT * 100, nav)
 
     def _exit(self, today: date) -> None:
         qty = self.state.holding_qty
+        # Capture avg cost BEFORE selling — after the sell the position is
+        # gone and avg cost reads back as the fill, recording pnl ~= 0.
+        bp = self._broker_position()
+        if bp is not None:
+            broker_qty, broker_avg = bp
+            if broker_qty <= 0:
+                self.logger.error("EXIT: broker flat but state holds %.4f — "
+                                  "reconciling (clearing state).", qty)
+                self._reconciled = self._reconcile(today)
+                return
+            if broker_qty < qty:
+                self.logger.warning("EXIT qty capped to broker holding %.4f "
+                                    "(state %.4f).", broker_qty, qty)
+                qty = broker_qty
+            avg = broker_avg or self.state.entry_avg_cost
+        else:
+            avg = self.state.entry_avg_cost
+            self.logger.warning("EXIT: broker position unknown; using state "
+                                "avg cost %.2f.", avg)
         price = self.broker.get_current_price(FLOW_SYMBOL) or 0.0
         order_id = self.broker.place_market_order(FLOW_SYMBOL, "SELL", qty)
         if not order_id:
             self.logger.error("EXIT order failed for %s x%.4f — will retry next tick.",
                               FLOW_SYMBOL, qty)
             return
-        fill = self.broker.get_order_fill_price(order_id) or price
-        # entry avg from broker position if available, else state-era price
-        pos = (self.broker.get_positions() or {}).get(FLOW_SYMBOL, {})
-        avg = float(pos.get("avg_cost", 0.0)) or fill
-        pnl = (fill - avg) * qty
-        self.state.holding_qty = 0.0
-        self.state.exited_month = f"{today.year:04d}-{today.month:02d}"
-        self.state.save()
-        self._record(today, "SELL", qty, fill, "FLOW_EXIT", pnl=pnl)
-        self.logger.info("FLOW EXIT: %s x%.4f @ %.2f pnl=%.2f", FLOW_SYMBOL, qty, fill, pnl)
+        fill_info = self._fill(order_id)
+        if fill_info and fill_info[0]:
+            filled_qty, fill = float(fill_info[0]), float(fill_info[1])
+        else:
+            bp = self._broker_position()
+            remaining = bp[0] if bp is not None else 0.0
+            filled_qty = max(qty - remaining, 0.0) if bp is not None else qty
+            fill = (fill_info[1] if fill_info and fill_info[1] else price)
+            self.logger.error("EXIT fill unconfirmed for order %s — recording "
+                              "filled=%.4f derived from broker position.",
+                              order_id, filled_qty)
+        if not avg:
+            avg = fill
+            self.logger.warning("EXIT avg cost unknown — recorded pnl will be 0.")
+        pnl = (fill - avg) * filled_qty
+        remaining_qty = round(qty - filled_qty, 4)
+        if remaining_qty > 0:
+            self.logger.warning("EXIT partial fill: %.4f of %.4f; %.4f remains, "
+                                "will retry next tick.", filled_qty, qty, remaining_qty)
+            self.state.holding_qty = remaining_qty
+        else:
+            self.state.holding_qty = 0.0
+            self.state.entry_avg_cost = 0.0
+            self.state.exited_month = f"{today.year:04d}-{today.month:02d}"
+        self.state.save(getattr(self, "_state_path", _STATE_PATH))
+        if filled_qty > 0:
+            self._record(today, "SELL", filled_qty, fill, "FLOW_EXIT", pnl=pnl)
+        self._log_slippage("SELL", price, fill)
+        self.logger.info("FLOW EXIT: %s x%.4f @ %.2f avg_cost=%.2f pnl=%.2f",
+                         FLOW_SYMBOL, filled_qty, fill, avg, pnl)
 
     def _record(self, today: date, action: str, qty: float, price: float,
                 reason: str, pnl: float) -> None:
