@@ -40,6 +40,14 @@ class AlpacaConfig:
     api_key: str = field(default_factory=lambda: os.getenv("APCA_API_KEY_ID", "").strip())
     api_secret: str = field(default_factory=lambda: os.getenv("APCA_API_SECRET_KEY", "").strip())
     paper_mode: bool = field(default_factory=lambda: os.getenv("TRADING_MODE", "paper").lower() == "paper")
+    # Market-data feed for US bars, shared by live (price_feed.py) and
+    # research (research/data.py) so both see the same tape. "iex" is
+    # the free single-exchange feed; "sip" is the consolidated tape and
+    # needs the paid data plan -- switching is Abinash's pending
+    # decision (Phase 1), so the default stays iex everywhere.
+    data_feed: str = field(
+        default_factory=lambda: os.getenv("ALPACA_DATA_FEED", "iex").strip().lower() or "iex"
+    )
 
 
 @dataclass

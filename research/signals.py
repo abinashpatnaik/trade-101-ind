@@ -28,14 +28,16 @@ from typing import Dict
 import numpy as np
 import pandas as pd
 
+from features import rsi as _rsi
+from features import sma as _sma
+from features import true_range as _true_range
 
-def _rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = delta.where(delta > 0, 0).fillna(0)
-    loss = (-delta.where(delta < 0, 0)).fillna(0)
-    ag = gain.rolling(period, min_periods=period).mean()
-    al = loss.rolling(period, min_periods=period).mean()
-    return 100 - (100 / (1 + ag / (al + 1e-9)))
+
+# RSI/SMA/true-range come from features.py -- the single definition
+# shared with training and live. Phase 1 note: _rsi is now Wilder RSI;
+# the catalogue's published measurements used a simple-mean RSI, so
+# re-running those studies would shift values slightly. They measured
+# zero edge and are not being retested (rebuild plan, Phase 2).
 
 
 class Momentum20:
@@ -68,7 +70,7 @@ class PullbackInUptrend:
             c = df["Close"]
             if len(c) < 61:
                 continue
-            sma50 = c.rolling(50).mean()
+            sma50 = _sma(c, 50)
             if not (c.iloc[-1] > sma50.iloc[-1] and sma50.iloc[-1] > sma50.iloc[-21]):
                 continue
             ret60 = c.iloc[-1] / c.iloc[-61] - 1
@@ -94,7 +96,7 @@ class LowRsiUptrend:
             c = df["Close"]
             if len(c) < 71:
                 continue
-            sma50 = c.rolling(50).mean()
+            sma50 = _sma(c, 50)
             if not (c.iloc[-1] > sma50.iloc[-1] and sma50.iloc[-1] > sma50.iloc[-21]):
                 continue
             r = _rsi(c).iloc[-1]
@@ -142,8 +144,7 @@ class RocketIgnition:
 
             # True range series, then the 10-day ATR baseline that EXCLUDES the
             # last bar (so the bar can be compared against its own history).
-            prev_c = c.shift(1)
-            tr = np.maximum(h - l, np.maximum((h - prev_c).abs(), (l - prev_c).abs()))
+            tr = _true_range(h, l, c)
             baseline_atr = float(tr.iloc[-11:-1].mean())
             if not np.isfinite(baseline_atr) or baseline_atr <= 0:
                 continue

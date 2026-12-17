@@ -36,6 +36,9 @@ import numpy as np
 import pandas as pd
 
 from agents.base import BaseAgent
+from features import adx as _shared_adx
+from features import atr as _shared_atr
+from features import ema as _shared_ema
 
 REGIME_DIRECTIVES: Dict[str, Dict[str, float]] = {
     "TRENDING": {
@@ -118,43 +121,32 @@ def compute_index_indicators(df_intraday: pd.DataFrame, df_daily: pd.DataFrame) 
     """
     out = {"adx": 0.0, "atr_pct": 0.0, "atr_pct_p90": 0.0, "ema20_slope": 0.0}
 
-    # --- ADX(14) on intraday bars (Wilder's smoothing approximated w/ EMA) ---
+    # --- ADX(14) on intraday bars: features.adx, the shared Wilder
+    # definition (this module's private copy already used Wilder
+    # smoothing, unlike the old SMA-smoothed train/live ADX -- Phase 1
+    # unified on Wilder, so regime reads here are unchanged). ---
     if df_intraday is not None and len(df_intraday) > 30:
-        high = df_intraday["High"].astype(float)
-        low = df_intraday["Low"].astype(float)
-        close = df_intraday["Close"].astype(float)
-        up = high.diff()
-        down = -low.diff()
-        plus_dm = up.where((up > down) & (up > 0), 0.0)
-        minus_dm = down.where((down > up) & (down > 0), 0.0)
-        tr = pd.concat(
-            [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
-            axis=1,
-        ).max(axis=1)
-        atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
-        plus_di = 100 * plus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr
-        minus_di = 100 * minus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr
-        dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-        adx = dx.ewm(alpha=1 / 14, adjust=False).mean()
-        if not adx.dropna().empty:
-            out["adx"] = float(adx.dropna().iloc[-1])
+        adx_series = _shared_adx(
+            df_intraday["High"].astype(float),
+            df_intraday["Low"].astype(float),
+            df_intraday["Close"].astype(float),
+        )
+        if not adx_series.dropna().empty:
+            out["adx"] = float(adx_series.dropna().iloc[-1])
 
     # --- Daily ATR%, its trailing p90, and EMA20 slope ---
+    # ATR% now uses the shared Wilder ATR (features.atr); it was a
+    # 14-bar SMA of true range, so values shift slightly vs history.
     if df_daily is not None and len(df_daily) > 25:
         high = df_daily["High"].astype(float)
         low = df_daily["Low"].astype(float)
         close = df_daily["Close"].astype(float)
-        tr = pd.concat(
-            [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
-            axis=1,
-        ).max(axis=1)
-        atr = tr.rolling(14).mean()
-        atr_pct_series = (atr / close).dropna()
+        atr_pct_series = (_shared_atr(high, low, close) / close).dropna()
         if not atr_pct_series.empty:
             out["atr_pct"] = float(atr_pct_series.iloc[-1])
             out["atr_pct_p90"] = float(np.percentile(atr_pct_series.values, 90))
 
-        ema20 = close.ewm(span=20, adjust=False).mean()
+        ema20 = _shared_ema(close, 20)
         tail = ema20.tail(5)
         if len(tail) == 5 and tail.iloc[-1] > 0:
             # Least-squares slope over the last 5 days, normalised by price
