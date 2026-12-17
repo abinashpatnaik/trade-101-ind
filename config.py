@@ -371,9 +371,14 @@ class VettingConfig:
     ev_threshold_pct: float = 0.0
     # Require at least this many backtest trades to APPROVE a symbol; below it,
     # block rather than pass on absence of evidence. 0 keeps the original
-    # "zero trades is a neutral PASS" behavior (raise deliberately after
-    # observing approval/block rates on the ML-aligned backtest).
-    min_backtest_trades: int = 0
+    # "zero trades is a neutral PASS" behavior. Phase 1 chunk 3: US compose
+    # sets VETTING_MIN_BACKTEST_TRADES=1 so a zero-trade replay (or a data
+    # error) no longer approves a symbol on no evidence — fail closed,
+    # consistent with Phase 0. Raise deliberately after observing
+    # approval/block rates; a 10d lookback rarely yields many trades.
+    min_backtest_trades: int = field(
+        default_factory=lambda: int(os.getenv("VETTING_MIN_BACKTEST_TRADES", "0"))
+    )
     # Hybrid per-stock buy threshold: during vetting, each nominated symbol's
     # buy bar is set to this percentile of its OWN backtest ML-confidence
     # distribution (bounded [floor, 0.90] -- see threshold_relative_lift),

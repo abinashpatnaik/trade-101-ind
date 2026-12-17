@@ -204,6 +204,7 @@ class AIValidator:
         sentiment_score: float,
         decision: Decision,
         buy_threshold: float = 0.60,
+        record_log: bool = True,
     ) -> Decision:
         """
         Validates a trading decision. Uses 'day' model for BUYs, 'swing' model for SELLs.
@@ -265,7 +266,8 @@ class AIValidator:
                 approved = prob_success <= 0.40
                 reason = f"ML Validator ({mode.upper()}) {'APPROVED' if approved else 'REJECTED'} SELL (Confidence of upward trend: {prob_success*100:.1f}%)"
 
-            self._save_log(symbol, decision.action, bool(approved), reason)
+            if record_log:
+                self._save_log(symbol, decision.action, bool(approved), reason)
             
             if approved:
                 logger.info(f"ML Gate PASSED: {reason}")
