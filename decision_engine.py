@@ -33,8 +33,9 @@ import os
 import time
 import json
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time as dtime
 from typing import Dict, Optional
+from zoneinfo import ZoneInfo
 
 from config import config, ACTIVE_MARKET
 from trading_costs import round_trip_cost_pct
@@ -267,6 +268,43 @@ class DecisionEngine:
             "Entry %d%s recorded for %s today.",
             self._entries_today[symbol], f"/{cap}" if cap > 0 else "", symbol,
         )
+
+    def entries_used_today(self) -> int:
+        """Total filled BUY entries (all symbols) in the current session."""
+        self._roll_entry_day()
+        return sum(self._entries_today.values())
+
+    def _earliest_entry_block(self) -> Optional[str]:
+        """Reason string if new entries are still before the configured
+        earliest-entry time (Phase 0 guardrail), else None.
+
+        Live evidence: 09:xx ET entries lost $5.30 over 162 trips while
+        10:xx entries were net positive. The gate uses a real IANA zone
+        (America/New_York by default) so EST/EDT are both correct; a
+        malformed config value disables the gate with a warning rather
+        than crashing the decision path.
+        """
+        raw = str(getattr(self._risk, "earliest_entry_time", "") or "").strip()
+        if not raw:
+            return None
+        try:
+            hh, mm = raw.split(":")
+            earliest = dtime(int(hh), int(mm))
+            tz = ZoneInfo(str(getattr(self._risk, "earliest_entry_tz",
+                                      "America/New_York") or "America/New_York"))
+        except Exception as exc:
+            logger.warning(
+                "EARLIEST_ENTRY_TIME=%r unusable (%s) — earliest-entry gate "
+                "disabled.", raw, exc,
+            )
+            return None
+        now_local = datetime.now(tz)
+        if now_local.time() < earliest:
+            return (
+                f"before earliest entry time {raw} {tz.key} "
+                f"(now {now_local:%H:%M} {tz.key})"
+            )
+        return None
 
     def register_cooldown(self, symbol: str, is_loss: bool) -> None:
         """
@@ -593,6 +631,40 @@ class DecisionEngine:
         active_ml_confidence = ml_confidence_day
         is_ai_driver = config.ai.primary_driver and config.ai.enabled and active_ml_confidence > 0.0
 
+        # --- Fail-closed entries (Phase 0 guardrail) ---
+        # When AI is the primary driver but no ML confidence is available
+        # (model missing/failed to load, feature pipeline error), the old
+        # behaviour silently degraded to the classic trend+sentiment path —
+        # a strategy nobody chose, running unlabelled. With
+        # FAIL_CLOSED_ENTRIES on, new entries block instead, loudly.
+        # Held positions keep the classic path so exits are never stranded.
+        if (
+            getattr(config.agent, "fail_closed_entries", False)
+            and config.ai.enabled
+            and config.ai.primary_driver
+            and active_ml_confidence <= 0.0
+            and not already_held
+        ):
+            logger.warning(
+                "FAIL-CLOSED: BUY blocked for %s — AI primary driver enabled "
+                "but no ML confidence available (model missing/failed?). "
+                "Refusing silent fallback to the classic path.",
+                symbol,
+            )
+            return Decision(
+                action="HOLD",
+                confidence=0.0,
+                reason=(
+                    "Fail-closed: AI primary driver enabled but ML confidence "
+                    "unavailable — entry blocked rather than falling back to "
+                    "the classic path."
+                ),
+                quantity=0,
+                stop_loss_price=0.0,
+                take_profit_price=0.0,
+                combined_score=0.0, ml_confidence=active_ml_confidence,
+            )
+
         if is_ai_driver:
             combined_score = active_ml_confidence  # Keep as 0.0 - 1.0 for UI clarity
             confidence = active_ml_confidence
@@ -715,6 +787,55 @@ class DecisionEngine:
                     take_profit_price=0.0,
                     combined_score=combined_score, ml_confidence=active_ml_confidence,
                 )
+
+            # --- Earliest-entry gate (Phase 0 guardrail) ---
+            # No new entries before the configured local time. Live 09:xx ET
+            # entries lost $5.30 over 162 trips; 10:xx entries were net
+            # positive. Entries only — exits are never time-gated.
+            earliest_block = self._earliest_entry_block()
+            if earliest_block:
+                logger.info(
+                    "BUY blocked for %s — %s.", symbol, earliest_block,
+                )
+                return Decision(
+                    action="HOLD",
+                    confidence=confidence,
+                    reason=(
+                        f"BUY signal (score={combined_score:.3f}) but {symbol} "
+                        f"entry deferred — {earliest_block}."
+                    ),
+                    quantity=0,
+                    stop_loss_price=0.0,
+                    take_profit_price=0.0,
+                    combined_score=combined_score, ml_confidence=active_ml_confidence,
+                )
+
+            # --- Daily trade cap (Phase 0 guardrail) ---
+            # Hard ceiling on filled BUY entries per session, all symbols.
+            # July 2026 churn (210 round trips) was the account's biggest
+            # bleed; Aug-Sep at ~2 trips/day were ~break-even. With measured
+            # expectancy negative, each blocked entry saves its friction.
+            daily_cap = int(getattr(self._risk, "max_trades_per_day", 0) or 0)
+            if daily_cap > 0 and not already_held:
+                used_today = self.entries_used_today()
+                if used_today >= daily_cap:
+                    logger.info(
+                        "BUY blocked for %s — daily trade cap reached (%d/%d).",
+                        symbol, used_today, daily_cap,
+                    )
+                    return Decision(
+                        action="HOLD",
+                        confidence=confidence,
+                        reason=(
+                            f"BUY signal (score={combined_score:.3f}) but the "
+                            f"daily trade cap ({daily_cap}) is already reached "
+                            f"({used_today} entries today) — avoiding churn."
+                        ),
+                        quantity=0,
+                        stop_loss_price=0.0,
+                        take_profit_price=0.0,
+                        combined_score=combined_score, ml_confidence=active_ml_confidence,
+                    )
 
             # --- Churn cap: limit re-entries into the same symbol per session ---
             # Measured expectancy is negative, so a blocked re-entry saves the

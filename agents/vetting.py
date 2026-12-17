@@ -22,6 +22,10 @@ Data discipline:
   historical-data credit cap).
 - This agent never writes the SQLite DB — read-only consumer.
 - Data failures degrade to PASS: absence of evidence never blocks trading.
+  EXCEPTION (Phase 0 guardrail): with FAIL_CLOSED_ENTRIES on, a vetting
+  data failure — or a missing ML model while AI validation is enabled —
+  BLOCKS the symbol instead. Silent PASS-on-failure is how unvetted
+  symbols traded for months in a configuration nobody chose.
 """
 
 from __future__ import annotations
@@ -171,6 +175,23 @@ class VettingAgent(BaseAgent):
             for symbol in symbols:
                 if self.stopped:
                     break
+                # Fail-closed (Phase 0): AI validation enabled but the day
+                # model never loaded — replay would silently score on the
+                # classic path and PASS on absence of evidence. Block.
+                if (
+                    getattr(self.config.agent, "fail_closed_entries", False)
+                    and getattr(self.config.ai, "enabled", False)
+                    and getattr(self.ai_validator, "model_day", None) is None
+                ):
+                    self.logger.warning(
+                        "FAIL-CLOSED: %s BLOCKED — AI validation enabled but "
+                        "day ML model unavailable; refusing classic-path vetting.",
+                        symbol,
+                    )
+                    blocked[symbol] = "ML model unavailable (fail-closed)"
+                    report[symbol] = {"verdict": "FAIL",
+                                      "error": "ML model unavailable (fail-closed)"}
+                    continue
                 try:
                     df = self.price_feed.get_ohlcv(
                         symbol,
@@ -194,9 +215,18 @@ class VettingAgent(BaseAgent):
 
                     result = replay(symbol, df, self.decision_engine, self.trend_engine, params, self.ai_validator)
                 except Exception as exc:
-                    self.logger.warning("Vet replay failed for %s (PASS by default): %s", symbol, exc)
-                    approved.append(symbol)
-                    report[symbol] = {"verdict": "PASS", "error": str(exc)}
+                    if getattr(self.config.agent, "fail_closed_entries", False):
+                        # Fail-closed (Phase 0): absence of evidence blocks.
+                        self.logger.warning(
+                            "FAIL-CLOSED: vet replay failed for %s — BLOCKED "
+                            "(was PASS by default): %s", symbol, exc,
+                        )
+                        blocked[symbol] = f"vetting data failure (fail-closed): {exc}"
+                        report[symbol] = {"verdict": "FAIL", "error": str(exc)}
+                    else:
+                        self.logger.warning("Vet replay failed for %s (PASS by default): %s", symbol, exc)
+                        approved.append(symbol)
+                        report[symbol] = {"verdict": "PASS", "error": str(exc)}
                     continue
 
                 # Hybrid per-stock buy threshold: calibrate this symbol's live

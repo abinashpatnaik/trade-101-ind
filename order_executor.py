@@ -731,15 +731,34 @@ class OrderExecutor:
         self._record_order_intent(symbol, "PYRAMID_ADD", order_id, current_price, quantity)
         return True
 
-    def close_position(self, symbol: str, quantity: float, outsideRth: bool = False) -> bool:
+    def close_position(
+        self, symbol: str, quantity: float, outsideRth: bool = False,
+        signal_price: Optional[float] = None,
+    ) -> bool:
         """
         Convenience method to immediately close an open position via a market
         SELL order without consulting the Decision engine.
 
         Cancels any open bracket orders for *symbol* first.
 
+        ``signal_price`` is the reference (decision/trigger) price at exit
+        time, recorded in order_intents_{MARKET}.csv exactly like BUY
+        intents so SELL-leg slippage can be measured (Phase 0 guardrail —
+        previously only the decision-engine SELL path logged an intent,
+        while trailing/stop/EOD exits through here logged nothing, leaving
+        the sell leg of the 0.18% friction model unmeasured). When the
+        caller does not supply it, the broker's current price is captured
+        before the order is placed.
+
         Returns True if the order was successfully placed.
         """
+        if not signal_price or signal_price <= 0:
+            get_price = getattr(self._ibkr, "get_current_price", None)
+            if callable(get_price):
+                try:
+                    signal_price = get_price(symbol)
+                except Exception:
+                    signal_price = None
         self._cancel_bracket(symbol)
 
         if not self._ibkr.is_connected():
@@ -766,6 +785,10 @@ class OrderExecutor:
             self._trailing_high.pop(symbol, None)
             self._lock_armed.pop(symbol, None)
             self._lock_levels.pop(symbol, None)
+            if signal_price and signal_price > 0:
+                self._record_order_intent(
+                    symbol, "SELL", order_id, float(signal_price), quantity
+                )
 
             # Capture the real average fill price so the recorded SELL reflects
             # where the order actually executed — not a live quote fetched later

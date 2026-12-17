@@ -151,10 +151,18 @@ class TradingAgent:
         if config.ai.enabled and (
             self.ai_validator.model_day is None or self.ai_validator.model_swing is None
         ):
-            logger.warning(
-                "XGBoost models not found — running degraded on the classic "
-                "path until the trainer agent publishes models (ev:model)."
-            )
+            if getattr(config.agent, "fail_closed_entries", False):
+                logger.warning(
+                    "FAIL-CLOSED: XGBoost models not found — new entries are "
+                    "BLOCKED (exits stay live) until the trainer agent "
+                    "publishes models (ev:model). No silent classic-path "
+                    "fallback."
+                )
+            else:
+                logger.warning(
+                    "XGBoost models not found — running degraded on the classic "
+                    "path until the trainer agent publishes models (ev:model)."
+                )
 
         # --- Bus wiring ---
         self.bus = Bus(ACTIVE_MARKET, config.bus.redis_url)
@@ -390,7 +398,7 @@ class TradingAgent:
                             symbol, exit_trigger,
                         )
                         return
-                    closed = self.executor.close_position(symbol, qty)
+                    closed = self.executor.close_position(symbol, qty, signal_price=price)
                     if not closed:
                         logger.warning(
                             "INSTANT exit for %s (%s) was rejected by the broker — "
@@ -827,7 +835,7 @@ class TradingAgent:
                                 symbol, exit_trigger,
                             )
                             return
-                        closed = self.executor.close_position(symbol, qty)
+                        closed = self.executor.close_position(symbol, qty, signal_price=current_price)
                         if not closed:
                             logger.warning(
                                 "Software exit for %s (%s) was rejected by the broker — "
@@ -977,7 +985,7 @@ class TradingAgent:
 
                 if self.executor is not None:
                     try:
-                        success = self.executor.close_position(symbol, qty)
+                        success = self.executor.close_position(symbol, qty, signal_price=current_price)
                         if success:
                             pnl = (current_price - avg_cost) * qty
                             with self._positions_lock:
@@ -1133,7 +1141,7 @@ class TradingAgent:
                     continue
 
                 if self.executor is not None:
-                    success = self.executor.close_position(symbol, qty)
+                    success = self.executor.close_position(symbol, qty, signal_price=current_price)
                 else:
                     logger.warning("OrderExecutor not available — cannot close %s.", symbol)
                     continue
@@ -1267,7 +1275,8 @@ class TradingAgent:
                                                     if self.broker is None or not self.broker.is_connected():
                                                         self._connect_broker()
                                                     success = self.executor.close_position(
-                                                        symbol, qty, outsideRth=True
+                                                        symbol, qty, outsideRth=True,
+                                                        signal_price=current_price,
                                                     )
                                                     if success:
                                                         fill_price = self.executor.pop_fill_price(symbol)
