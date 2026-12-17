@@ -196,6 +196,7 @@ services:
       - HC_AGENT=trainer
       - EOD_API_KEY=${EOD_API_KEY}
       - TZ=Asia/Kolkata
+      - CL_TARGET_OVERRIDES_ENABLED=${CL_TARGET_OVERRIDES_ENABLED:-false}
 
   # =========================================================================
   # US (NASDAQ / Alpaca)
@@ -364,6 +365,7 @@ services:
       - ALPACA_DATA_FEED=${ALPACA_DATA_FEED:-iex}
       - US_TRAINING_SOURCE=${US_TRAINING_SOURCE:-alpaca}
       - DAY_TRAIN_DAYS=${DAY_TRAIN_DAYS:-60}
+      - CL_TARGET_OVERRIDES_ENABLED=${CL_TARGET_OVERRIDES_ENABLED:-false}
       - EOD_API_KEY=${EOD_API_KEY}
       - TZ=America/New_York
 
