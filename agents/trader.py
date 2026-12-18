@@ -169,6 +169,7 @@ class TradingAgent:
         self._reload_model_flag = threading.Event()
         self._bus_stop = threading.Event()
         self._blocklist: Dict[str, Dict] = {}
+        self._vetting_gate_warned: Optional[str] = None
 
         # Publish every recorded trade for the vetting agent's live-accuracy
         # monitor. Failures inside the hook are swallowed by the tracker.
@@ -297,27 +298,108 @@ class TradingAgent:
             except Exception as exc:
                 logger.error("Model reload failed: %s", exc)
 
+    @staticmethod
+    def _vetting_gate(vetted, session_date: str, gate_enabled: bool,
+                      max_age_minutes: int = 720, now=None):
+        """Decide what the vetting verdict means for today's entry targets.
+
+        Returns ``(targets, reason)``:
+          * ``targets`` is a list — AUTHORITATIVE entry targets (possibly
+            empty: vetting approved nothing, or its report is missing/stale
+            with the gate on). Callers must NOT fall through to file/universe.
+          * ``targets`` is None — no authoritative verdict; caller falls
+            through to the legacy daily-targets file / config universe
+            (advisory mode, or no verdict published yet with gate off).
+
+        Bug this pins (live, 2026-12-17): vetting blocked every nomination
+        (0 approved — each replay produced 0 trades, FAIL under
+        VETTING_MIN_BACKTEST_TRADES=1), yet MRNA was bought. The old code
+        only honoured the verdict when ``approved`` was non-empty; an empty
+        approved list fell through to the full universe, making the whole
+        backtest screen advisory exactly when it said "trade nothing".
+        """
+        if not gate_enabled:
+            if (isinstance(vetted, dict)
+                    and vetted.get("session_date") == session_date
+                    and isinstance(vetted.get("approved"), list)
+                    and vetted["approved"]):
+                blocked = vetted.get("blocked") or {}
+                approved = [s for s in vetted["approved"] if s not in blocked]
+                return approved, "advisory verdict honoured (gate off)"
+            return None, "advisory mode, no usable verdict"
+        # Gate ON: fail closed on anything that is not a fresh, well-formed
+        # verdict for today. Exits never pass through here.
+        if not isinstance(vetted, dict) or not vetted:
+            return [], "vetting report missing"
+        if vetted.get("session_date") != session_date:
+            return [], (f"vetting report stale (session_date="
+                        f"{vetted.get('session_date')!r}, today={session_date!r})")
+        generated_at = vetted.get("generated_at")
+        if not generated_at:
+            return [], "vetting report has no generated_at timestamp"
+        try:
+            ts = datetime.fromisoformat(str(generated_at))
+        except (ValueError, TypeError):
+            return [], f"vetting report generated_at unparseable: {generated_at!r}"
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        age_minutes = (now - ts).total_seconds() / 60.0
+        if age_minutes > max_age_minutes:
+            return [], (f"vetting report stale ({age_minutes:.0f} min old, "
+                        f"max {max_age_minutes})")
+        if age_minutes < -5:
+            return [], f"vetting report timestamp in the future ({age_minutes:.0f} min)"
+        approved = vetted.get("approved")
+        if not isinstance(approved, list):
+            return [], "vetting report approved list malformed"
+        blocked = vetted.get("blocked") or {}
+        # Defence in depth: a symbol in both lists is blocked, never entered.
+        targets = [s for s in approved if s not in blocked]
+        if not targets:
+            return [], (f"vetting approved 0 symbols "
+                        f"({len(blocked)} blocked) — entries blocked")
+        return targets, f"vetting approved {len(targets)} symbol(s)"
+
     def _effective_targets(self) -> list:
-        """Vetted targets from the bus (today only) → daily_targets file →
-        static config universe.
+        """Entry targets for today.
+
+        With VETTING_GATE_ENTRIES on (US), the vetting verdict is
+        authoritative and fail-closed: only today's approved symbols may be
+        entered, and a missing/stale/empty verdict means NO new entries
+        (held positions are still exit-managed by the caller). With the
+        gate off, legacy behaviour: vetted targets if usable, else the
+        daily_targets file, else the static config universe.
 
         Whatever the source, dual-listed names are collapsed to their NSE leg
         (``prefer_nse``): a stock on both NSE and BSE is traded once, on the
         more liquid NSE side, never on both. BSE-only names are untouched.
         """
         vetted = self.bus.get_state("vetted_targets")
-        if vetted and vetted.get("session_date") == self.session.get_session_date():
-            approved = vetted.get("approved")
-            if approved and isinstance(approved, list):
-                blocked = vetted.get("blocked") or {}
-                if blocked:
-                    logger.info(
-                        "Vetting: %d approved, %d blocked (%s)",
-                        len(approved), len(blocked),
-                        ", ".join(f"{s}: {r}" for s, r in list(blocked.items())[:5]),
+        gate = bool(getattr(config.vetting, "gate_entries", False))
+        targets, reason = self._vetting_gate(
+            vetted, self.session.get_session_date(), gate,
+            max_age_minutes=int(getattr(config.vetting, "max_age_minutes", 720)),
+        )
+        if targets is not None:
+            if not targets:
+                # Loud, but once per distinct reason — this runs every loop.
+                if self._vetting_gate_warned != reason:
+                    self._vetting_gate_warned = reason
+                    logger.warning(
+                        "VETTING GATE: %s. No new entries until vetting "
+                        "approves a symbol (exits unaffected). Rollback: "
+                        "US_VETTING_GATE_ENTRIES=false.", reason,
                     )
-                return prefer_nse(sorted(approved))
-
+            else:
+                self._vetting_gate_warned = None
+                blocked = (vetted or {}).get("blocked") or {}
+                logger.info(
+                    "Vetting gate: %d approved, %d blocked (%s)",
+                    len(targets), len(blocked),
+                    ", ".join(f"{s}: {r}" for s, r in list(blocked.items())[:5]),
+                )
+            return prefer_nse(sorted(targets))
         try:
             data_dir = os.path.dirname(config.agent.trades_csv)
             targets_file = os.path.join(data_dir, f"daily_targets_{ACTIVE_MARKET}.json")

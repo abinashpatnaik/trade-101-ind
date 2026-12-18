@@ -261,6 +261,10 @@ class VettingAgent(BaseAgent):
                 "vetted_targets",
                 {
                     "session_date": session_date,
+                    # Freshness proof for the trader's vetting gate: without
+                    # a timestamp the trader cannot tell today's verdict
+                    # from a leftover one and fails closed.
+                    "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                     "approved": sorted(approved),
                     "blocked": blocked,
                     "source": source,
