@@ -379,6 +379,25 @@ class VettingConfig:
     min_backtest_trades: int = field(
         default_factory=lambda: int(os.getenv("VETTING_MIN_BACKTEST_TRADES", "0"))
     )
+    # Vetting gate (2026-12-18): when true, the vetting agent's verdict is
+    # AUTHORITATIVE for new entries — only symbols it approved today may be
+    # entered; an empty approved list, a missing/stale report, or a blocked
+    # symbol all block entries (exits unaffected). Before this, verdicts were
+    # advisory: _effective_targets() fell through to the daily-targets file /
+    # full config universe whenever approved was empty, so on 2026-12-17
+    # vetting blocked every nomination (0 approved) yet MRNA still traded.
+    # Default false keeps IN/standalone behaviour; US compose opts in.
+    # ROLLBACK: set US_VETTING_GATE_ENTRIES=false in the server .env and
+    # restart agent-us — verdicts revert to advisory immediately.
+    gate_entries: bool = field(
+        default_factory=lambda: str(os.getenv("VETTING_GATE_ENTRIES", "false")).lower() == "true"
+    )
+    # A vetted_targets report older than this is stale and (with the gate on)
+    # blocks new entries. Premarket vetting runs hours before the close, so
+    # the default spans a full session; session_date must also match today.
+    max_age_minutes: int = field(
+        default_factory=lambda: int(os.getenv("VETTING_MAX_AGE_MINUTES", "720"))
+    )
     # Hybrid per-stock buy threshold: during vetting, each nominated symbol's
     # buy bar is set to this percentile of its OWN backtest ML-confidence
     # distribution (bounded [floor, 0.90] -- see threshold_relative_lift),

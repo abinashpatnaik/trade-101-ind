@@ -241,6 +241,15 @@ services:
       - EARLIEST_ENTRY_TIME=${US_EARLIEST_ENTRY_ET:-10:00}
       - EARLIEST_ENTRY_TZ=America/New_York
       - FAIL_CLOSED_ENTRIES=${US_FAIL_CLOSED_ENTRIES:-true}
+      # Vetting gate (2026-12-18): vetting verdicts AUTHORITATIVE for entries.
+      # On 2026-12-17 vetting approved 0 symbols yet MRNA traded, because an
+      # empty approved list fell through to the full universe. With the gate
+      # on, missing/stale/empty verdict = no new entries (exits unaffected).
+      # CONSEQUENCE: entries likely drop to zero until vetting replays
+      # produce >=1 trade (VETTING_MIN_BACKTEST_TRADES=1). Rollback:
+      # US_VETTING_GATE_ENTRIES=false in server .env + restart agent-us.
+      - VETTING_GATE_ENTRIES=${US_VETTING_GATE_ENTRIES:-true}
+      - VETTING_MAX_AGE_MINUTES=${US_VETTING_MAX_AGE_MINUTES:-720}
       # Risk per trade: 0.75% of NAV at the stop. Weekly kill-switch below
       # pauses NEW entries after a -4% NAV week (net of costs).
       - MAX_RISK_PER_TRADE_PCT=${US_MAX_RISK_PER_TRADE:-0.0075}

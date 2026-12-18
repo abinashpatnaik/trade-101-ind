@@ -173,6 +173,24 @@ class OrderExecutor:
         except Exception as exc:
             logger.error("Failed to load OrderExecutor state: %s", exc)
 
+    def _clear_symbol_state(self, symbol: str, dump: bool = True) -> None:
+        """Drop every protective-tracker entry for *symbol* and persist.
+
+        Bug this pins (live, 2026-12-17): close_position() popped the
+        in-memory tracker but never called _dump_state(), so
+        executor_state_{MARKET}.json still held MRNA's trailing stop after
+        the exit. On the next start that phantom stop was reloaded for a
+        position that no longer existed. Every exit path must clear AND
+        persist, atomically from the caller's point of view.
+        """
+        self._open_orders.pop(symbol, None)
+        self._trailing_high.pop(symbol, None)
+        self._lock_armed.pop(symbol, None)
+        self._lock_levels.pop(symbol, None)
+        self._orphan_syncs.pop(symbol, None)
+        if dump:
+            self._dump_state()
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -360,11 +378,7 @@ class OrderExecutor:
                     "SELL skipped for %s — broker shows 0 shares held. Clearing.",
                     symbol,
                 )
-                self._open_orders.pop(symbol, None)
-                self._trailing_high.pop(symbol, None)
-                self._lock_armed.pop(symbol, None)
-                self._lock_levels.pop(symbol, None)
-                self._dump_state()
+                self._clear_symbol_state(symbol)
                 return False
 
             self._cancel_bracket(symbol)
@@ -385,11 +399,7 @@ class OrderExecutor:
                 )
                 return False
 
-            self._open_orders.pop(symbol, None)
-            self._trailing_high.pop(symbol, None)
-            self._lock_armed.pop(symbol, None)
-            self._lock_levels.pop(symbol, None)
-            self._dump_state()
+            self._clear_symbol_state(symbol)
             self._record_order_intent(
                 symbol, "SELL", sell_order_id, current_price, live_qty
             )
@@ -695,10 +705,9 @@ class OrderExecutor:
                     symbol, quantity,
                 )
                 return False
-            self._open_orders.pop(symbol, None)
-            self._trailing_high.pop(symbol, None)
-            self._lock_armed.pop(symbol, None)
-            self._lock_levels.pop(symbol, None)
+            # Clear AND persist — without the dump the on-disk state keeps
+            # a phantom trailing stop for a closed position (2026-12-17).
+            self._clear_symbol_state(symbol)
             if signal_price and signal_price > 0:
                 self._record_order_intent(
                     symbol, "SELL", order_id, float(signal_price), quantity
@@ -803,18 +812,30 @@ class OrderExecutor:
         # appeared in the broker snapshot yet.
         current = {s for s, p in open_positions.items() if float(p.get("quantity", 0)) > 0}
         pruned = False
-        for sym in list(self._open_orders.keys()):
+        # Union of every tracker dict: a trailing_high/lock entry with no
+        # open order and no broker position is a phantom stop (e.g. state
+        # persisted before an exit that never dumped). The old loop only
+        # iterated _open_orders, so such orphans were never pruned.
+        tracked = (set(self._open_orders) | set(self._trailing_high)
+                   | set(self._lock_armed) | set(self._lock_levels))
+        for sym in sorted(tracked):
             if sym in current:
                 self._orphan_syncs.pop(sym, None)
+                continue
+            if sym not in self._open_orders:
+                # No protective order to protect — nothing a just-placed
+                # buy could be waiting on. Prune immediately.
+                self._clear_symbol_state(sym, dump=False)
+                pruned = True
+                logger.warning(
+                    "Pruned phantom trailing-stop state for %s "
+                    "(no open order, no broker position).", sym,
+                )
                 continue
             n = self._orphan_syncs.get(sym, 0) + 1
             self._orphan_syncs[sym] = n
             if n >= self._ORPHAN_GRACE:
-                self._open_orders.pop(sym, None)
-                self._trailing_high.pop(sym, None)
-                self._lock_armed.pop(sym, None)
-                self._lock_levels.pop(sym, None)
-                self._orphan_syncs.pop(sym, None)
+                self._clear_symbol_state(sym, dump=False)
                 pruned = True
                 logger.info(
                     "Pruned stale protective order for %s (no broker position for %d syncs).",
