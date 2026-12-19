@@ -1,0 +1,142 @@
+"""India SIP accumulator: rotation, caps, whitelist, no-sell, idempotency."""
+import json
+
+import pytest
+
+import india_sip as sip
+
+PRICES = {"HDFCBANK": 877, "AXISBANK": 1405, "SHRIRAMFIN": 889,
+          "ICICIBANK": 1636, "INFY": 1099, "TCS": 2540,
+          "ITC": 305, "HINDUNILVR": 2178}
+PE_OK = {s: pe for s, (_, _, pe) in sip.BASKET.items()}
+
+
+class FakeClient:
+    def __init__(self, holdings=None, cash=50_000):
+        self._holdings = holdings or {}
+        self._cash = cash
+        self.placed = []
+
+    def holdings(self):
+        return self._holdings
+
+    def prices(self):
+        return dict(PRICES)
+
+    def cash(self):
+        return self._cash
+
+    def place_buy(self, order, month):
+        assert order.symbol in sip.WHITELIST
+        self.placed.append(order)
+        return {"stat": "Ok", "norenordno": f"ORD{len(self.placed)}"}
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for k in ("INDIA_SIP_KILL", "INDIA_SIP_AUTO", "INDIA_SIP_APPROVED_MONTH",
+              "INDIA_SIP_PE_JSON", "INDIA_SIP_PE_FILE", "INDIA_SIP_PE_GUARDRAIL",
+              "INDIA_SIP_PE_CEILING_MULT", "INDIA_SIP_MONTHLY_RS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("INDIA_SIP_PE_JSON", json.dumps(PE_OK))
+
+
+def test_basket_weights_and_whitelist():
+    assert len(sip.WHITELIST) == 8
+    assert abs(sum(w for _, w, _ in sip.BASKET.values()) - 1) < 1e-9
+    assert all(t.endswith("-EQ") for t, _, _ in sip.BASKET.values())
+
+
+def test_rotation_month1_within_cap():
+    plan = sip.build_plan("2027-01", {}, PRICES, cash=50_000, pe_map=PE_OK)
+    assert 9_000 < plan.total <= 10_000
+    assert plan.residual_cash == pytest.approx(10_000 - plan.total)
+    assert all(o.symbol in sip.WHITELIST for o in plan.orders)
+
+
+def test_rotation_buys_underweight_not_overweight():
+    holdings = {"INFY": sip.Holding("INFY", 100, 1000, PRICES["INFY"])}
+    plan = sip.build_plan("2027-02", holdings, PRICES, 50_000, PE_OK)
+    assert all(o.symbol != "INFY" for o in plan.orders)
+
+
+def test_hard_cap_env_cannot_raise(monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_MONTHLY_RS", "50000")
+    assert sip.monthly_budget() == 10_000
+    plan = sip.build_plan("2027-01", {}, PRICES, 999_999, PE_OK, budget=50_000)
+    assert plan.total <= 10_000
+
+
+def test_cash_limits_budget():
+    plan = sip.build_plan("2027-01", {}, PRICES, cash=3_000, pe_map=PE_OK)
+    assert plan.total <= 3_000
+
+
+def test_guardrail_skips_expensive_and_missing_pe():
+    pe = dict(PE_OK, HINDUNILVR=45.7 * 2)
+    del pe["TCS"]
+    plan = sip.build_plan("2027-01", {}, PRICES, 50_000, pe)
+    bought = {o.symbol for o in plan.orders}
+    assert "HINDUNILVR" not in bought and "TCS" not in bought
+    assert "ceiling" in plan.skipped["HINDUNILVR"]
+    assert "unavailable" in plan.skipped["TCS"]
+
+
+def test_guardrail_off_is_explicit(monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_PE_GUARDRAIL", "off")
+    assert sip.guardrail_skips({}) == {}
+
+
+def test_no_sell_path_exists():
+    assert not hasattr(sip.ShoonyaClient, "place_sell")
+    src = open(sip.__file__).read()
+    assert '"trantype": "S"' not in src and "'S'" not in src.split("place_buy")[1]
+
+
+def test_plan_mode_places_nothing(tmp_path):
+    c = FakeClient()
+    out = sip.run("plan", "2027-01", c, tmp_path / "s.json")
+    assert out["status"] == "planned-not-approved" and c.placed == []
+
+
+def test_execute_requires_approval(tmp_path):
+    c = FakeClient()
+    out = sip.run("execute", "2027-01", c, tmp_path / "s.json")
+    assert out["status"] == "planned-not-approved" and c.placed == []
+
+
+def test_execute_approved_then_idempotent(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_APPROVED_MONTH", "2027-01")
+    c = FakeClient()
+    out = sip.run("execute", "2027-01", c, tmp_path / "s.json")
+    assert out["status"] == "executed" and c.placed
+    assert out["total"] <= 10_000
+    n = len(c.placed)
+    out2 = sip.run("execute", "2027-01", c, tmp_path / "s.json")
+    assert out2["status"] == "duplicate-month-refused"
+    assert len(c.placed) == n  # nothing placed twice
+
+
+def test_kill_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_KILL", "true")
+    monkeypatch.setenv("INDIA_SIP_AUTO", "true")
+    c = FakeClient()
+    assert sip.run("execute", "2027-01", c, tmp_path / "s.json")["status"] == "killed"
+    assert c.placed == []
+
+
+def test_monitor_alerts_read_only(tmp_path):
+    holdings = {"ITC": sip.Holding("ITC", 10, 500, PRICES["ITC"])}  # -39%
+    c = FakeClient(holdings)
+    out = sip.run("monitor", "2027-01", c, tmp_path / "s.json")
+    assert any("ITC" in a and "below avg cost" in a for a in out["alerts"])
+    assert c.placed == []
+
+
+def test_place_buy_rejects_non_whitelist(monkeypatch):
+    monkeypatch.setenv("SHOONYA_USER_ID", "TEST")
+    monkeypatch.setenv("SHOONYA_ACCESS_TOKEN", "x")
+    client = sip.ShoonyaClient(session=object())
+    with pytest.raises(AssertionError):
+        client.place_buy(sip.PlannedOrder("RELIANCE", "RELIANCE-EQ", 1, 100),
+                         "2027-01")

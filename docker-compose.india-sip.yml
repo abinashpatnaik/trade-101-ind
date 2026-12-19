@@ -1,0 +1,37 @@
+# India monthly SIP accumulator — opt-in override, profile-gated.
+# Does NOT start on normal deploy. Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.india-sip.yml \
+#     --profile india-sip run --rm india-sip python -m india_sip plan
+# Modes: plan (default, report only) | execute | monitor (read-only alerts)
+# Orders need INDIA_SIP_APPROVED_MONTH=YYYY-MM for that run, or
+# INDIA_SIP_AUTO=true. Kill switch: INDIA_SIP_KILL=true.
+services:
+  india-sip:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: india-sip
+    profiles: ["india-sip"]
+    command: ["python", "-m", "india_sip", "plan"]
+    environment:
+      - TZ=Asia/Kolkata
+      # Shoonya credentials — env only, never commit values.
+      - SHOONYA_USER_ID=${SHOONYA_USER_ID:-}
+      - SHOONYA_ACCOUNT_ID=${SHOONYA_ACCOUNT_ID:-}
+      - SHOONYA_CLIENT_ID=${SHOONYA_CLIENT_ID:-}
+      - SHOONYA_SECRET=${SHOONYA_SECRET:-}
+      - SHOONYA_AUTH_CODE=${SHOONYA_AUTH_CODE:-}
+      - SHOONYA_ACCESS_TOKEN=${SHOONYA_ACCESS_TOKEN:-}
+      # Safety gates (all default to no orders).
+      - INDIA_SIP_KILL=${INDIA_SIP_KILL:-false}
+      - INDIA_SIP_AUTO=${INDIA_SIP_AUTO:-false}
+      - INDIA_SIP_APPROVED_MONTH=${INDIA_SIP_APPROVED_MONTH:-}
+      - INDIA_SIP_MONTHLY_RS=${INDIA_SIP_MONTHLY_RS:-10000}
+      - INDIA_SIP_PE_GUARDRAIL=${INDIA_SIP_PE_GUARDRAIL:-true}
+      - INDIA_SIP_PE_CEILING_MULT=${INDIA_SIP_PE_CEILING_MULT:-1.5}
+      - INDIA_SIP_PE_JSON=${INDIA_SIP_PE_JSON:-}
+      - INDIA_SIP_STATE=/app/data/india_sip_state.json
+    volumes:
+      - ./:/app
+      - ./data:/app/data
+    restart: "no"
