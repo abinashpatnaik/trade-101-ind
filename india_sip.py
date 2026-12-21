@@ -242,16 +242,18 @@ class ShoonyaClient:
         self._s = session
 
     def _post(self, endpoint: str, payload: dict) -> dict:
+        # Noren wants a raw body "jData=<json>[&jKey=..]", not form-encoding
+        # (form-encoded jData was rejected live with HTTP 400, 2026-12-21).
         payload = {"uid": self.uid, **payload}
-        headers = {}
-        data = {"jData": json.dumps(payload)}
+        headers = {"Content-Type": "text/plain"}
+        body = "jData=" + json.dumps(payload)
         host = self.HOST
         if self._jkey:
             host = self.TP_HOST
-            data["jKey"] = self._jkey
+            body += "&jKey=" + self._jkey
         elif self._token:
             headers["Authorization"] = f"Bearer {self._token}"
-        r = self._s.post(host + endpoint, data=data,
+        r = self._s.post(host + endpoint, data=body,
                          headers=headers, timeout=30)
         r.raise_for_status()
         return r.json()
@@ -338,7 +340,8 @@ class ShoonyaClient:
             "source": "API",
         }
         r = self._s.post(self.TP_HOST + "QuickAuth",
-                         data={"jData": json.dumps(payload)}, timeout=30)
+                         data="jData=" + json.dumps(payload),
+                         headers={"Content-Type": "text/plain"}, timeout=30)
         r.raise_for_status()
         resp = r.json()
         self._jkey = resp.get("susertoken")
@@ -374,17 +377,24 @@ class ShoonyaClient:
         resp = self._post("Holdings", {"actid": self.actid})
         out = {}
         rows = resp if isinstance(resp, list) else resp.get("holdings", [])
+        def n(row, key):
+            return int(float(row.get(key) or 0))
+
         for row in rows:
-            tsym = row.get("tsym", "")
-            sym = tsym.replace("-EQ", "")
+            # Noren nests the symbol: exch_tsym=[{"exch","token","tsym"}, ...]
+            tsyms = [e.get("tsym", "") for e in row.get("exch_tsym") or []
+                     if e.get("exch") == "NSE"]
+            sym = tsyms[0].replace("-EQ", "") if tsyms else ""
             if sym not in WHITELIST:
                 continue  # ignore anything outside the basket
-            qty = int(float(row.get("npoadqty") or row.get("holdqty") or 0))
+            # Noren's documented valuation quantity.
+            qty = (n(row, "btstqty") + n(row, "holdqty") + n(row, "brkcolqty")
+                   + n(row, "unplgdqty") + n(row, "benqty")
+                   + max(n(row, "npoadqty"), n(row, "dpqty")) - n(row, "usedqty"))
             if qty <= 0:
                 continue
-            out[sym] = Holding(sym, qty,
-                               float(row.get("upldprc") or 0),
-                               float(row.get("lp") or 0))
+            # Holdings carry no LTP; prices() supplies it.
+            out[sym] = Holding(sym, qty, float(row.get("upldprc") or 0), 0.0)
         return out
 
     def cash(self) -> float:
@@ -469,17 +479,33 @@ def run(mode: str, month: str, client, state_path: Path,
                 "previous": state["months"][month]}
     if plan.total > HARD_MONTHLY_CAP:
         return {"status": "cap-exceeded-refused", "month": month}
+    if not plan.orders:
+        # Don't burn the month on an empty plan (e.g. no P/E source set).
+        report["status"] = "nothing-to-execute"
+        return report
 
+    # Record the month BEFORE placing, and after each order, so a crash
+    # mid-loop can't lead to a re-run that buys the same names twice.
     results = []
+    state["months"][month] = {"executed_at": now.isoformat(),
+                              "total": round(plan.total, 2), "results": results}
+    save_state(state_path, state)
     for order in plan.orders:  # buys only; place_buy asserts whitelist
         resp = client.place_buy(order, month)
         results.append({"symbol": order.symbol, "qty": order.quantity,
                         "orderno": resp.get("norenordno"),
                         "stat": resp.get("stat")})
-    state["months"][month] = {"executed_at": now.isoformat(),
-                              "total": round(plan.total, 2), "results": results}
-    save_state(state_path, state)
-    report.update(status="executed", results=results)
+        save_state(state_path, state)
+    ok = [r for r in results if r["stat"] == "Ok"]
+    if not ok:
+        # Every order rejected (e.g. market closed): nothing bought, so
+        # free the month for a retry.
+        del state["months"][month]
+        save_state(state_path, state)
+        report.update(status="all-orders-rejected", results=results)
+        return report
+    status = "executed" if len(ok) == len(results) else "executed-with-rejections"
+    report.update(status=status, results=results)
     return report
 
 

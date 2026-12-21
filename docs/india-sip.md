@@ -5,8 +5,9 @@ delivery (CNC) buys only, **never sells**, Rs10,000/month hard cap.
 
 Basket (target weights): Infosys 20%, HDFC Bank 15%, TCS 15%, ITC 15%,
 Axis Bank 10%, HUL 10%, Shriram Finance 7.5%, ICICI Bank 7.5%.
-Each month buys the most-underweight names in whole shares; residual
-cash rolls forward. Rebalance by contribution only.
+Each month buys the most-underweight names in whole shares. Leftover
+cash stays in the account but is NOT added to next month's budget (the
+Rs10,000 cap applies to each run). Rebalance by contribution only.
 
 ## Safety invariants
 - Whitelist of exactly 8 symbols; `place_buy` asserts membership.
