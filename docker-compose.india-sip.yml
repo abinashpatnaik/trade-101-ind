@@ -9,7 +9,7 @@ services:
   india-sip:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.india-sip
     container_name: india-sip
     profiles: ["india-sip"]
     command: ["python", "-m", "india_sip", "plan"]
