@@ -19,10 +19,11 @@ Standalone service, deliberately separate from the trading bots:
 
 Shoonya auth, two routes:
 1. Auto-login (preferred, approved 2026-12-21): if SHOONYA_PASSWORD and
-   SHOONYA_TOTP_SECRET are set, authenticate() logs in itself via Noren
-   QuickAuth (pwd=SHA256(password), factor2=TOTP generated locally,
-   appkey=SHA256(uid|secret), vc=SHOONYA_VENDOR_CODE or client id) and
-   uses the returned susertoken as jKey on the NorenWClientTP host.
+   SHOONYA_TOTP_SECRET are set, authenticate() drives Shoonya's OAuth
+   login page headlessly (Selenium, per Shoonya's own automation guide),
+   captures the redirect auth code and exchanges it via GenAcsTok.
+   Legacy Noren QuickAuth is tried only if Selenium is unavailable
+   (it returned 502 live on 2026-12-21, likely retired).
    Password/TOTP secret live in server .env only, never logged.
 2. Manual OAuth fallback: SHOONYA_AUTH_CODE from the browser authorize
    redirect, exchanged via GenAcsTok (SHA256 client_id+secret+code),
@@ -255,6 +256,71 @@ class ShoonyaClient:
         r.raise_for_status()
         return r.json()
 
+    def _oauth_auto_login(self) -> str:
+        """Drive Shoonya OAuth login headlessly; return auth code.
+        Mirrors Shoonya's published Selenium automation guide."""
+        import time as _time
+        from urllib.parse import parse_qs, urlparse
+        from selenium import webdriver
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support import expected_conditions as EC
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        client_id = os.environ["SHOONYA_CLIENT_ID"]
+        url = ("https://api.shoonya.com/OAuthlogin/investor-entry-level/"
+               f"login?api_key={client_id}&route_to={self.uid}")
+        options = webdriver.ChromeOptions()
+        for arg in ("--headless=new", "--no-sandbox",
+                    "--disable-dev-shm-usage", "--window-size=1920,1080"):
+            options.add_argument(arg)
+        options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+        driver = webdriver.Chrome(options=options)
+        try:
+            wait = WebDriverWait(driver, 30)
+            driver.get(url)
+            wait.until(EC.element_to_be_clickable(
+                (By.CSS_SELECTOR, "input[type='password']")))
+            _time.sleep(1)
+            inputs = [i for i in driver.find_elements(
+                By.CSS_SELECTOR,
+                "input:not([type='hidden']):not([type='checkbox'])"
+                ":not([type='radio'])") if i.is_displayed()]
+            if len(inputs) < 3:
+                raise RuntimeError(
+                    f"OAuth login page: {len(inputs)} visible inputs")
+            values = [self.uid, os.environ["SHOONYA_PASSWORD"],
+                      totp_now(os.environ["SHOONYA_TOTP_SECRET"])]
+            for element, value in zip(inputs, values):
+                element.click(); _time.sleep(0.1)
+                element.clear(); element.send_keys(value); _time.sleep(0.1)
+            wait.until(EC.element_to_be_clickable(
+                (By.XPATH, "//button[normalize-space()='LOGIN']"))).click()
+            deadline = _time.time() + 60
+            while _time.time() < deadline:
+                for entry in driver.get_log("performance"):
+                    try:
+                        msg = json.loads(entry["message"])["message"]
+                    except Exception:
+                        continue
+                    if msg.get("method") != "Network.requestWillBeSent":
+                        continue
+                    req_url = msg.get("params", {}).get(
+                        "request", {}).get("url", "")
+                    if "code=" in req_url:
+                        code = parse_qs(urlparse(req_url).query).get(
+                            "code", [None])[0]
+                        if code:
+                            return code
+                if "code=" in driver.current_url:
+                    code = parse_qs(urlparse(
+                        driver.current_url).query).get("code", [None])[0]
+                    if code:
+                        return code
+                _time.sleep(0.5)
+            raise RuntimeError("OAuth auto-login: no auth code in 60s")
+        finally:
+            driver.quit()
+
     def _quick_auth(self) -> None:
         """Noren QuickAuth auto-login with password + generated TOTP."""
         password = os.environ["SHOONYA_PASSWORD"]
@@ -288,8 +354,13 @@ class ShoonyaClient:
             return
         if os.environ.get("SHOONYA_PASSWORD") and \
                 os.environ.get("SHOONYA_TOTP_SECRET"):
-            self._quick_auth()
-            return
+            try:
+                code = self._oauth_auto_login()
+            except ImportError:
+                self._quick_auth()
+                return
+            os.environ["SHOONYA_AUTH_CODE"] = code
+            # fall through to GenAcsTok exchange below
         code = os.environ["SHOONYA_AUTH_CODE"]
         client_id = os.environ["SHOONYA_CLIENT_ID"]
         secret = os.environ["SHOONYA_SECRET"]

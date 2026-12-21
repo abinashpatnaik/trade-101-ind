@@ -1,0 +1,13 @@
+# India SIP only: base image + headless Chromium for OAuth auto-login.
+FROM python:3.11-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    chromium chromium-driver curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt selenium
+COPY *.py .
+RUN mkdir -p /app/logs /app/data
+ENV TZ=Asia/Kolkata PYTHONUNBUFFERED=1
+CMD ["python", "-m", "india_sip", "plan"]
