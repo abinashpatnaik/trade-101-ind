@@ -140,3 +140,56 @@ def test_place_buy_rejects_non_whitelist(monkeypatch):
     with pytest.raises(AssertionError):
         client.place_buy(sip.PlannedOrder("RELIANCE", "RELIANCE-EQ", 1, 100),
                          "2027-01")
+
+
+def test_totp_rfc6238_vector():
+    # RFC 6238 SHA1 test secret "12345678901234567890" base32, T=59 -> 94287082 (8-digit); 6-digit tail
+    assert sip.totp_now("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", at=59) == "287082"
+
+
+class _Resp:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
+class _Session:
+    def __init__(self):
+        self.calls = []
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        self.calls.append((url, data, headers))
+        if url.endswith("QuickAuth"):
+            return _Resp({"stat": "Ok", "susertoken": "tok123"})
+        return _Resp({"stat": "Ok", "cash": "0"})
+
+
+def test_quick_auth_auto_login(monkeypatch):
+    monkeypatch.setenv("SHOONYA_USER_ID", "FN1")
+    monkeypatch.setenv("SHOONYA_CLIENT_ID", "FN1_U")
+    monkeypatch.setenv("SHOONYA_SECRET", "sekret")
+    monkeypatch.setenv("SHOONYA_PASSWORD", "hunter2")
+    monkeypatch.setenv("SHOONYA_TOTP_SECRET", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    monkeypatch.delenv("SHOONYA_ACCESS_TOKEN", raising=False)
+    session = _Session()
+    client = sip.ShoonyaClient(session=session)
+    client.authenticate()
+    url, data, _ = session.calls[0]
+    assert url.endswith("NorenWClientTP/QuickAuth")
+    import hashlib, json
+    payload = json.loads(data["jData"])
+    assert payload["pwd"] == hashlib.sha256(b"hunter2").hexdigest()
+    assert payload["appkey"] == hashlib.sha256(b"FN1|sekret").hexdigest()
+    assert payload["vc"] == "FN1_U"
+    assert len(payload["factor2"]) == 6 and payload["factor2"].isdigit()
+    assert "hunter2" not in data["jData"]
+    # subsequent calls carry jKey on TP host
+    assert client.cash() == 0.0
+    url2, data2, _ = session.calls[1]
+    assert "NorenWClientTP/Limits" in url2
+    assert data2["jKey"] == "tok123"
