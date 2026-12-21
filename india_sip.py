@@ -11,8 +11,9 @@ Standalone service, deliberately separate from the trading bots:
 - Idempotency: one executed run per calendar month (state file).
 - Valuation guardrail: a name is skipped that month if its P/E exceeds
   INDIA_SIP_PE_CEILING_MULT (default 1.5x) its entry-zone P/E.
-  P/E source is explicit: INDIA_SIP_PE_JSON env ({"HDFCBANK": 16.9, ...})
-  or INDIA_SIP_PE_FILE (JSON file). If the guardrail is on (default) and
+  P/E source: INDIA_SIP_PE_JSON env ({"HDFCBANK": 16.9, ...}), else
+  INDIA_SIP_PE_FILE (JSON file), else Yahoo trailing P/E via yfinance
+  (INDIA_SIP_PE_SOURCE=manual turns Yahoo off). If the guardrail is on and
   a name's P/E is unavailable, that name is skipped (fail-safe).
   Set INDIA_SIP_PE_GUARDRAIL=off to disable consciously.
 - Credentials via env only (SHOONYA_*), never logged.
@@ -46,11 +47,12 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 log = logging.getLogger("india_sip")
 
+IST = timezone(timedelta(hours=5, minutes=30))
 HARD_MONTHLY_CAP = 10_000.0  # Rs; env can lower, never raise
 
 # name -> (Noren tradingsymbol, target weight, entry-zone P/E from screen)
@@ -113,8 +115,29 @@ def monthly_budget() -> float:
     return max(0.0, min(raw, HARD_MONTHLY_CAP))
 
 
+def fetch_pe_yahoo() -> dict:
+    """Trailing P/E per basket name from Yahoo (yfinance, SYMBOL.NS).
+    Names Yahoo can't price are left out, so the guardrail skips them."""
+    try:
+        import yfinance as yf
+    except ImportError:
+        log.warning("yfinance not installed; no automatic P/E")
+        return {}
+    out = {}
+    for sym in BASKET:
+        try:
+            pe = yf.Ticker(f"{sym}.NS").info.get("trailingPE")
+        except Exception as e:  # network/format errors: skip the name
+            log.warning("Yahoo P/E failed for %s: %s", sym, e)
+            continue
+        if isinstance(pe, (int, float)) and pe > 0:
+            out[sym] = float(pe)
+    return out
+
+
 def load_pe_map() -> dict:
-    """Explicit P/E source: env JSON or JSON file. {} if unavailable."""
+    """P/E source, in order: INDIA_SIP_PE_JSON, INDIA_SIP_PE_FILE, then
+    Yahoo (unless INDIA_SIP_PE_SOURCE=manual). {} if all unavailable."""
     raw = os.environ.get("INDIA_SIP_PE_JSON")
     if raw:
         try:
@@ -129,7 +152,18 @@ def load_pe_map() -> dict:
             return {k.upper(): float(v) for k, v in data.items()}
         except (ValueError, AttributeError, OSError):
             log.warning("P/E file unparseable; treating P/E as unavailable")
-    return {}
+            return {}
+    if os.environ.get("INDIA_SIP_PE_SOURCE", "yahoo").lower() == "manual":
+        return {}
+    return fetch_pe_yahoo()
+
+
+def market_open(now: datetime) -> bool:
+    """NSE regular session, Mon-Fri 09:15-15:30 IST. Exchange holidays
+    aren't listed: orders on one are rejected and the month is freed."""
+    ist = now.astimezone(IST)
+    hm = (ist.hour, ist.minute)
+    return ist.weekday() < 5 and (9, 15) <= hm < (15, 30)
 
 
 def guardrail_skips(pe_map: dict) -> dict:
@@ -242,16 +276,18 @@ class ShoonyaClient:
         self._s = session
 
     def _post(self, endpoint: str, payload: dict) -> dict:
+        # Noren wants a raw body "jData=<json>[&jKey=..]", not form-encoding
+        # (form-encoded jData was rejected live with HTTP 400, 2026-12-21).
         payload = {"uid": self.uid, **payload}
-        headers = {}
-        data = {"jData": json.dumps(payload)}
+        headers = {"Content-Type": "text/plain"}
+        body = "jData=" + json.dumps(payload)
         host = self.HOST
         if self._jkey:
             host = self.TP_HOST
-            data["jKey"] = self._jkey
+            body += "&jKey=" + self._jkey
         elif self._token:
             headers["Authorization"] = f"Bearer {self._token}"
-        r = self._s.post(host + endpoint, data=data,
+        r = self._s.post(host + endpoint, data=body,
                          headers=headers, timeout=30)
         r.raise_for_status()
         return r.json()
@@ -338,7 +374,8 @@ class ShoonyaClient:
             "source": "API",
         }
         r = self._s.post(self.TP_HOST + "QuickAuth",
-                         data={"jData": json.dumps(payload)}, timeout=30)
+                         data="jData=" + json.dumps(payload),
+                         headers={"Content-Type": "text/plain"}, timeout=30)
         r.raise_for_status()
         resp = r.json()
         self._jkey = resp.get("susertoken")
@@ -374,17 +411,24 @@ class ShoonyaClient:
         resp = self._post("Holdings", {"actid": self.actid})
         out = {}
         rows = resp if isinstance(resp, list) else resp.get("holdings", [])
+        def n(row, key):
+            return int(float(row.get(key) or 0))
+
         for row in rows:
-            tsym = row.get("tsym", "")
-            sym = tsym.replace("-EQ", "")
+            # Noren nests the symbol: exch_tsym=[{"exch","token","tsym"}, ...]
+            tsyms = [e.get("tsym", "") for e in row.get("exch_tsym") or []
+                     if e.get("exch") == "NSE"]
+            sym = tsyms[0].replace("-EQ", "") if tsyms else ""
             if sym not in WHITELIST:
                 continue  # ignore anything outside the basket
-            qty = int(float(row.get("npoadqty") or row.get("holdqty") or 0))
+            # Noren's documented valuation quantity.
+            qty = (n(row, "btstqty") + n(row, "holdqty") + n(row, "brkcolqty")
+                   + n(row, "unplgdqty") + n(row, "benqty")
+                   + max(n(row, "npoadqty"), n(row, "dpqty")) - n(row, "usedqty"))
             if qty <= 0:
                 continue
-            out[sym] = Holding(sym, qty,
-                               float(row.get("upldprc") or 0),
-                               float(row.get("lp") or 0))
+            # Holdings carry no LTP; prices() supplies it.
+            out[sym] = Holding(sym, qty, float(row.get("upldprc") or 0), 0.0)
         return out
 
     def cash(self) -> float:
@@ -456,11 +500,19 @@ def run(mode: str, month: str, client, state_path: Path,
               "residual_cash": round(plan.residual_cash, 2),
               "orders": [vars(o) | {"value": round(o.value, 2)} for o in plan.orders],
               "skipped": plan.skipped}
+    if not pe_map and env_bool("INDIA_SIP_PE_GUARDRAIL", default=True):
+        report["warning"] = ("No P/E data: the valuation guardrail skipped "
+                             "every name. Set INDIA_SIP_PE_JSON or check "
+                             "Yahoo access.")
 
     approved = (os.environ.get("INDIA_SIP_APPROVED_MONTH") == month
                 or env_bool("INDIA_SIP_AUTO"))
     if mode != "execute" or not approved:
         report["status"] = "planned-not-approved"
+        return report
+
+    if not market_open(now):
+        report["status"] = "market-closed-refused"
         return report
 
     state = load_state(state_path)
@@ -469,17 +521,33 @@ def run(mode: str, month: str, client, state_path: Path,
                 "previous": state["months"][month]}
     if plan.total > HARD_MONTHLY_CAP:
         return {"status": "cap-exceeded-refused", "month": month}
+    if not plan.orders:
+        # Don't burn the month on an empty plan (e.g. no P/E source set).
+        report["status"] = "nothing-to-execute"
+        return report
 
+    # Record the month BEFORE placing, and after each order, so a crash
+    # mid-loop can't lead to a re-run that buys the same names twice.
     results = []
+    state["months"][month] = {"executed_at": now.isoformat(),
+                              "total": round(plan.total, 2), "results": results}
+    save_state(state_path, state)
     for order in plan.orders:  # buys only; place_buy asserts whitelist
         resp = client.place_buy(order, month)
         results.append({"symbol": order.symbol, "qty": order.quantity,
                         "orderno": resp.get("norenordno"),
                         "stat": resp.get("stat")})
-    state["months"][month] = {"executed_at": now.isoformat(),
-                              "total": round(plan.total, 2), "results": results}
-    save_state(state_path, state)
-    report.update(status="executed", results=results)
+        save_state(state_path, state)
+    ok = [r for r in results if r["stat"] == "Ok"]
+    if not ok:
+        # Every order rejected (e.g. market closed): nothing bought, so
+        # free the month for a retry.
+        del state["months"][month]
+        save_state(state_path, state)
+        report.update(status="all-orders-rejected", results=results)
+        return report
+    status = "executed" if len(ok) == len(results) else "executed-with-rejections"
+    report.update(status=status, results=results)
     return report
 
 

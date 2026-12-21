@@ -5,6 +5,8 @@ import pytest
 
 import india_sip as sip
 
+REAL_MARKET_OPEN = sip.market_open  # the autouse fixture stubs it out
+
 PRICES = {"HDFCBANK": 877, "AXISBANK": 1405, "SHRIRAMFIN": 889,
           "ICICIBANK": 1636, "INFY": 1099, "TCS": 2540,
           "ITC": 305, "HINDUNILVR": 2178}
@@ -39,6 +41,8 @@ def clean_env(monkeypatch):
               "INDIA_SIP_PE_CEILING_MULT", "INDIA_SIP_MONTHLY_RS"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("INDIA_SIP_PE_JSON", json.dumps(PE_OK))
+    monkeypatch.delenv("INDIA_SIP_PE_SOURCE", raising=False)
+    monkeypatch.setattr(sip, "market_open", lambda now: True)
 
 
 def test_basket_weights_and_whitelist():
@@ -182,14 +186,137 @@ def test_quick_auth_auto_login(monkeypatch):
     url, data, _ = session.calls[0]
     assert url.endswith("NorenWClientTP/QuickAuth")
     import hashlib, json
-    payload = json.loads(data["jData"])
+    assert data.startswith("jData=")
+    payload = json.loads(data[len("jData="):])
     assert payload["pwd"] == hashlib.sha256(b"hunter2").hexdigest()
     assert payload["appkey"] == hashlib.sha256(b"FN1|sekret").hexdigest()
     assert payload["vc"] == "FN1_U"
     assert len(payload["factor2"]) == 6 and payload["factor2"].isdigit()
-    assert "hunter2" not in data["jData"]
+    assert "hunter2" not in data
     # subsequent calls carry jKey on TP host
     assert client.cash() == 0.0
     url2, data2, _ = session.calls[1]
     assert "NorenWClientTP/Limits" in url2
-    assert data2["jKey"] == "tok123"
+    assert data2.startswith("jData=") and data2.endswith("&jKey=tok123")
+
+
+def test_genacstok_sends_raw_jdata_body(monkeypatch):
+    monkeypatch.setenv("SHOONYA_USER_ID", "FN1")
+    monkeypatch.setenv("SHOONYA_CLIENT_ID", "FN1_U")
+    monkeypatch.setenv("SHOONYA_SECRET", "sekret")
+    monkeypatch.setenv("SHOONYA_AUTH_CODE", "abc")
+    for k in ("SHOONYA_PASSWORD", "SHOONYA_TOTP_SECRET", "SHOONYA_ACCESS_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+
+    class S(_Session):
+        def post(self, url, data=None, headers=None, timeout=None):
+            self.calls.append((url, data, headers))
+            return _Resp({"stat": "Ok", "access_token": "at1"})
+
+    session = S()
+    client = sip.ShoonyaClient(session=session)
+    client.authenticate()
+    url, data, headers = session.calls[0]
+    assert url.endswith("NorenWClientAPI/GenAcsTok")
+    assert isinstance(data, str) and data.startswith("jData=")
+    assert json.loads(data[len("jData="):])["code"] == "abc"
+    assert client._token == "at1"
+
+
+def test_holdings_parses_noren_shape(monkeypatch):
+    monkeypatch.setenv("SHOONYA_USER_ID", "FN1")
+    monkeypatch.setenv("SHOONYA_ACCESS_TOKEN", "t")
+    rows = [
+        {"stat": "Ok", "exch_tsym": [{"exch": "NSE", "token": "1333", "tsym": "HDFCBANK-EQ"},
+                                     {"exch": "BSE", "token": "500180", "tsym": "HDFCBANK"}],
+         "holdqty": "0", "dpqty": "3", "npoadqty": "0", "btstqty": "0",
+         "usedqty": "0", "upldprc": "1650.50"},
+        {"stat": "Ok", "exch_tsym": [{"exch": "NSE", "token": "9", "tsym": "IDEA-EQ"}],
+         "holdqty": "100", "upldprc": "8"},
+    ]
+
+    class S(_Session):
+        def post(self, url, data=None, headers=None, timeout=None):
+            return _Resp(rows)
+
+    h = sip.ShoonyaClient(session=S()).holdings()
+    assert list(h) == ["HDFCBANK"]
+    assert h["HDFCBANK"].quantity == 3 and h["HDFCBANK"].avg_cost == 1650.50
+
+
+def test_execute_empty_plan_does_not_burn_month(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_APPROVED_MONTH", "2027-01")
+    monkeypatch.delenv("INDIA_SIP_PE_JSON")  # no P/E -> guardrail skips all
+    monkeypatch.setenv("INDIA_SIP_PE_SOURCE", "manual")
+    c = FakeClient()
+    state = tmp_path / "s.json"
+    r = sip.run("execute", "2027-01", c, state)
+    assert r["status"] == "nothing-to-execute" and not c.placed
+    assert "No P/E data" in r["warning"]
+    assert not state.exists() or "2027-01" not in json.loads(state.read_text())["months"]
+
+
+def test_all_rejected_frees_month(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_APPROVED_MONTH", "2027-01")
+
+    class Rejecting(FakeClient):
+        def place_buy(self, order, month):
+            self.placed.append(order)
+            return {"stat": "Not_Ok", "emsg": "market closed"}
+
+    state = tmp_path / "s.json"
+    r = sip.run("execute", "2027-01", Rejecting(), state)
+    assert r["status"] == "all-orders-rejected"
+    assert "2027-01" not in json.loads(state.read_text())["months"]
+
+
+def test_crash_mid_execute_still_blocks_rerun(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_APPROVED_MONTH", "2027-01")
+
+    class Crashing(FakeClient):
+        def place_buy(self, order, month):
+            if self.placed:
+                raise ConnectionError("network")
+            return super().place_buy(order, month)
+
+    state = tmp_path / "s.json"
+    with pytest.raises(ConnectionError):
+        sip.run("execute", "2027-01", Crashing(), state)
+    saved = json.loads(state.read_text())["months"]["2027-01"]
+    assert len(saved["results"]) == 1
+    c2 = FakeClient()
+    assert sip.run("execute", "2027-01", c2, state)["status"] == "duplicate-month-refused"
+    assert not c2.placed
+
+
+def test_market_open_ist_window():
+    from datetime import datetime, timezone
+    utc = timezone.utc
+    assert REAL_MARKET_OPEN(datetime(2026, 12, 21, 4, 0, tzinfo=utc))       # Mon 09:30 IST
+    assert not REAL_MARKET_OPEN(datetime(2026, 12, 21, 3, 30, tzinfo=utc))  # Mon 09:00 IST
+    assert not REAL_MARKET_OPEN(datetime(2026, 12, 21, 10, 0, tzinfo=utc)) # Mon 15:30 IST
+    assert not REAL_MARKET_OPEN(datetime(2026, 12, 19, 5, 0, tzinfo=utc))  # Saturday
+
+
+def test_execute_refused_when_market_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_APPROVED_MONTH", "2027-01")
+    monkeypatch.setattr(sip, "market_open", lambda now: False)
+    c = FakeClient()
+    r = sip.run("execute", "2027-01", c, tmp_path / "s.json")
+    assert r["status"] == "market-closed-refused" and not c.placed
+    assert not (tmp_path / "s.json").exists()
+
+
+def test_pe_falls_back_to_yahoo(monkeypatch):
+    import sys, types
+    monkeypatch.delenv("INDIA_SIP_PE_JSON")
+    pes = {"INFY.NS": 22.5, "TCS.NS": None}
+
+    class T:
+        def __init__(self, t):
+            self.info = {"trailingPE": pes.get(t)}
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=T))
+    assert sip.load_pe_map() == {"INFY": 22.5}
+    monkeypatch.setenv("INDIA_SIP_PE_SOURCE", "manual")
+    assert sip.load_pe_map() == {}

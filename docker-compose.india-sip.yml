@@ -34,6 +34,7 @@ services:
       - INDIA_SIP_PE_GUARDRAIL=${INDIA_SIP_PE_GUARDRAIL:-true}
       - INDIA_SIP_PE_CEILING_MULT=${INDIA_SIP_PE_CEILING_MULT:-1.5}
       - INDIA_SIP_PE_JSON=${INDIA_SIP_PE_JSON:-}
+      - INDIA_SIP_PE_SOURCE=${INDIA_SIP_PE_SOURCE:-yahoo}
       - INDIA_SIP_STATE=/app/data/india_sip_state.json
     volumes:
       - ./:/app
