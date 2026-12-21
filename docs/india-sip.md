@@ -29,10 +29,12 @@ cash rolls forward. Rebalance by contribution only.
 
 ## What Abinash does each run
 1. Fund Shoonya from the NRO account (>= monthly amount).
-2. Shoonya auth is OAuth-only (no TOTP auto-login per current docs):
+2. Auth: auto-login when `SHOONYA_PASSWORD` + `SHOONYA_TOTP_SECRET`
+   are set in server `.env` (Noren QuickAuth, TOTP generated locally,
+   vendor code defaults to client id). Fallback: browser OAuth —
    open `https://api.shoonya.com/OAuthlogin/authorize/oauth?client_id=<id>`,
-   log in with 2FA in the browser, copy the auth code from the redirect,
-   set `SHOONYA_AUTH_CODE` (or set `SHOONYA_ACCESS_TOKEN` directly).
+   log in with 2FA, copy the auth code from the redirect, set
+   `SHOONYA_AUTH_CODE` (or `SHOONYA_ACCESS_TOKEN` directly).
    Credentials live in server `.env` only, never in chat or git.
 3. Ensure the server's static IP is registered with Shoonya for the
    API key (SEBI retail-algo rule: orders only from registered IP).

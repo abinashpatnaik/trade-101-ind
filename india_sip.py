@@ -17,11 +17,16 @@ Standalone service, deliberately separate from the trading bots:
   Set INDIA_SIP_PE_GUARDRAIL=off to disable consciously.
 - Credentials via env only (SHOONYA_*), never logged.
 
-Shoonya auth (per public Noren API docs, Dec 2026): OAuth only, no
-TOTP auto-login. Each run day Abinash opens the authorize URL, logs in
-(2FA in browser), captures the auth code from the redirect, and either
-sets SHOONYA_AUTH_CODE (exchanged via GenAcsTok with SHA256 checksum of
-client_id+secret+auth_code) or sets SHOONYA_ACCESS_TOKEN directly.
+Shoonya auth, two routes:
+1. Auto-login (preferred, approved 2026-12-21): if SHOONYA_PASSWORD and
+   SHOONYA_TOTP_SECRET are set, authenticate() logs in itself via Noren
+   QuickAuth (pwd=SHA256(password), factor2=TOTP generated locally,
+   appkey=SHA256(uid|secret), vc=SHOONYA_VENDOR_CODE or client id) and
+   uses the returned susertoken as jKey on the NorenWClientTP host.
+   Password/TOTP secret live in server .env only, never logged.
+2. Manual OAuth fallback: SHOONYA_AUTH_CODE from the browser authorize
+   redirect, exchanged via GenAcsTok (SHA256 client_id+secret+code),
+   or SHOONYA_ACCESS_TOKEN directly.
 SEBI retail-algo rules: orders must come from the registered static IP
 (the server's fixed IP) — register it with Shoonya for the API key.
 
@@ -30,7 +35,11 @@ no orders. News/results monitoring is out of scope for v1.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
+import struct
+import time
 import json
 import logging
 import os
@@ -203,17 +212,29 @@ def save_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
+def totp_now(secret_b32: str, at: float | None = None) -> str:
+    """RFC 6238 TOTP (SHA1, 30s, 6 digits) from a base32 secret."""
+    key = base64.b32decode(secret_b32.replace(" ", "").upper())
+    counter = int((time.time() if at is None else at) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{code % 1_000_000:06d}"
+
+
 # ---------------------------------------------------------------- client
 class ShoonyaClient:
     """Minimal Noren REST client. Buy-only by construction: the only
     order method asserts B/C/whitelist and there is no sell path."""
 
     HOST = "https://api.shoonya.com/NorenWClientAPI/"
+    TP_HOST = "https://api.shoonya.com/NorenWClientTP/"
 
     def __init__(self, session=None):
         self.uid = os.environ["SHOONYA_USER_ID"]
         self.actid = os.environ.get("SHOONYA_ACCOUNT_ID", self.uid)
         self._token = os.environ.get("SHOONYA_ACCESS_TOKEN")
+        self._jkey = None
         if session is None:
             import requests
             session = requests.Session()
@@ -222,18 +243,52 @@ class ShoonyaClient:
     def _post(self, endpoint: str, payload: dict) -> dict:
         payload = {"uid": self.uid, **payload}
         headers = {}
-        if self._token:
+        data = {"jData": json.dumps(payload)}
+        host = self.HOST
+        if self._jkey:
+            host = self.TP_HOST
+            data["jKey"] = self._jkey
+        elif self._token:
             headers["Authorization"] = f"Bearer {self._token}"
-        r = self._s.post(self.HOST + endpoint,
-                         data={"jData": json.dumps(payload)},
+        r = self._s.post(host + endpoint, data=data,
                          headers=headers, timeout=30)
         r.raise_for_status()
         return r.json()
 
+    def _quick_auth(self) -> None:
+        """Noren QuickAuth auto-login with password + generated TOTP."""
+        password = os.environ["SHOONYA_PASSWORD"]
+        secret = os.environ["SHOONYA_SECRET"]
+        payload = {
+            "apkversion": "1.0.0",
+            "uid": self.uid,
+            "pwd": hashlib.sha256(password.encode()).hexdigest(),
+            "factor2": totp_now(os.environ["SHOONYA_TOTP_SECRET"]),
+            "vc": os.environ.get("SHOONYA_VENDOR_CODE")
+                  or os.environ["SHOONYA_CLIENT_ID"],
+            "appkey": hashlib.sha256(
+                f"{self.uid}|{secret}".encode()).hexdigest(),
+            "imei": os.environ.get("SHOONYA_IMEI", "abc1234"),
+            "source": "API",
+        }
+        r = self._s.post(self.TP_HOST + "QuickAuth",
+                         data={"jData": json.dumps(payload)}, timeout=30)
+        r.raise_for_status()
+        resp = r.json()
+        self._jkey = resp.get("susertoken")
+        if not self._jkey:
+            raise RuntimeError(
+                f"QuickAuth failed: {resp.get('emsg', 'no susertoken')}")
+        log.info("Shoonya QuickAuth login ok for %s", self.uid)
+
     def authenticate(self) -> None:
-        """Exchange SHOONYA_AUTH_CODE for a token if no token supplied.
-        The browser OAuth+2FA step itself is manual (see module docstring)."""
-        if self._token:
+        """Auto-login via QuickAuth when password+TOTP are configured;
+        otherwise exchange SHOONYA_AUTH_CODE (manual OAuth fallback)."""
+        if self._token or self._jkey:
+            return
+        if os.environ.get("SHOONYA_PASSWORD") and \
+                os.environ.get("SHOONYA_TOTP_SECRET"):
+            self._quick_auth()
             return
         code = os.environ["SHOONYA_AUTH_CODE"]
         client_id = os.environ["SHOONYA_CLIENT_ID"]
