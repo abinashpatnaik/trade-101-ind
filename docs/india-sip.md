@@ -21,10 +21,16 @@ Rs10,000 cap applies to each run). Rebalance by contribution only.
 - Idempotency: executed months recorded in `data/india_sip_state.json`;
   a second execute for the same month is refused.
 - Valuation guardrail: skip a name that month if P/E > 1.5x its
-  entry-zone P/E (configurable). P/E source is explicit —
-  `INDIA_SIP_PE_JSON` or `INDIA_SIP_PE_FILE`; if unavailable and the
-  guardrail is on (default), the name is skipped (fail-safe).
+  entry-zone P/E (configurable). P/E source, in order:
+  `INDIA_SIP_PE_JSON`, `INDIA_SIP_PE_FILE`, then Yahoo trailing P/E
+  (yfinance, `SYMBOL.NS`; `INDIA_SIP_PE_SOURCE=manual` turns Yahoo off).
+  A name with no P/E is skipped (fail-safe); if none have one, the
+  report carries a `warning`. Yahoo's P/E may be consolidated while the
+  entry-zone numbers came from a screen, so check the first few months.
   `INDIA_SIP_PE_GUARDRAIL=off` disables consciously.
+- `execute` refuses outside NSE hours (Mon-Fri 09:15-15:30 IST). Exchange
+  holidays aren't listed: orders on one are rejected, and a run where
+  every order is rejected frees the month for a retry.
 - Compose service is profile-gated (`india-sip`) in
   `docker-compose.india-sip.yml`; normal deploy does not start it.
 
@@ -41,8 +47,18 @@ Rs10,000 cap applies to each run). Rebalance by contribution only.
    API key (SEBI retail-algo rule: orders only from registered IP).
 4. Run `plan`, review the list, then set
    `INDIA_SIP_APPROVED_MONTH=YYYY-MM` and run `execute`.
-5. Monthly: refresh `INDIA_SIP_PE_JSON` from a fundamentals source;
-   annually: thesis review (sell decisions stay manual, in the app).
+5. Optional: override Yahoo with your own `INDIA_SIP_PE_JSON`.
+   Annually: thesis review (sell decisions stay manual, in the app).
+
+## Schedule (host crontab, not installed by deploy)
+Nothing in the repo schedules this bot. To run `monitor` every weekday
+morning and `plan` on the 1st, add to the host's crontab (times in UTC;
+04:15 UTC = 09:45 IST):
+
+    15 4 * * 1-5 cd /root/trading-agent && docker compose -f docker-compose.yml -f docker-compose.india-sip.yml --profile india-sip run --rm india-sip python -m india_sip monitor >> logs/india_sip.log 2>&1
+    15 4 1 * *   cd /root/trading-agent && docker compose -f docker-compose.yml -f docker-compose.india-sip.yml --profile india-sip run --rm india-sip python -m india_sip plan >> logs/india_sip.log 2>&1
+
+Output goes only to that log; nothing is emailed. `execute` stays manual.
 
 ## Monitor mode (read-only)
 `python -m india_sip monitor` — alerts on >25% drawdown from average

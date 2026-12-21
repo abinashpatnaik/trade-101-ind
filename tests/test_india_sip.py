@@ -5,6 +5,8 @@ import pytest
 
 import india_sip as sip
 
+REAL_MARKET_OPEN = sip.market_open  # the autouse fixture stubs it out
+
 PRICES = {"HDFCBANK": 877, "AXISBANK": 1405, "SHRIRAMFIN": 889,
           "ICICIBANK": 1636, "INFY": 1099, "TCS": 2540,
           "ITC": 305, "HINDUNILVR": 2178}
@@ -39,6 +41,8 @@ def clean_env(monkeypatch):
               "INDIA_SIP_PE_CEILING_MULT", "INDIA_SIP_MONTHLY_RS"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("INDIA_SIP_PE_JSON", json.dumps(PE_OK))
+    monkeypatch.delenv("INDIA_SIP_PE_SOURCE", raising=False)
+    monkeypatch.setattr(sip, "market_open", lambda now: True)
 
 
 def test_basket_weights_and_whitelist():
@@ -243,10 +247,12 @@ def test_holdings_parses_noren_shape(monkeypatch):
 def test_execute_empty_plan_does_not_burn_month(tmp_path, monkeypatch):
     monkeypatch.setenv("INDIA_SIP_APPROVED_MONTH", "2027-01")
     monkeypatch.delenv("INDIA_SIP_PE_JSON")  # no P/E -> guardrail skips all
+    monkeypatch.setenv("INDIA_SIP_PE_SOURCE", "manual")
     c = FakeClient()
     state = tmp_path / "s.json"
     r = sip.run("execute", "2027-01", c, state)
     assert r["status"] == "nothing-to-execute" and not c.placed
+    assert "No P/E data" in r["warning"]
     assert not state.exists() or "2027-01" not in json.loads(state.read_text())["months"]
 
 
@@ -281,3 +287,36 @@ def test_crash_mid_execute_still_blocks_rerun(tmp_path, monkeypatch):
     c2 = FakeClient()
     assert sip.run("execute", "2027-01", c2, state)["status"] == "duplicate-month-refused"
     assert not c2.placed
+
+
+def test_market_open_ist_window():
+    from datetime import datetime, timezone
+    utc = timezone.utc
+    assert REAL_MARKET_OPEN(datetime(2026, 12, 21, 4, 0, tzinfo=utc))       # Mon 09:30 IST
+    assert not REAL_MARKET_OPEN(datetime(2026, 12, 21, 3, 30, tzinfo=utc))  # Mon 09:00 IST
+    assert not REAL_MARKET_OPEN(datetime(2026, 12, 21, 10, 0, tzinfo=utc)) # Mon 15:30 IST
+    assert not REAL_MARKET_OPEN(datetime(2026, 12, 19, 5, 0, tzinfo=utc))  # Saturday
+
+
+def test_execute_refused_when_market_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDIA_SIP_APPROVED_MONTH", "2027-01")
+    monkeypatch.setattr(sip, "market_open", lambda now: False)
+    c = FakeClient()
+    r = sip.run("execute", "2027-01", c, tmp_path / "s.json")
+    assert r["status"] == "market-closed-refused" and not c.placed
+    assert not (tmp_path / "s.json").exists()
+
+
+def test_pe_falls_back_to_yahoo(monkeypatch):
+    import sys, types
+    monkeypatch.delenv("INDIA_SIP_PE_JSON")
+    pes = {"INFY.NS": 22.5, "TCS.NS": None}
+
+    class T:
+        def __init__(self, t):
+            self.info = {"trailingPE": pes.get(t)}
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=T))
+    assert sip.load_pe_map() == {"INFY": 22.5}
+    monkeypatch.setenv("INDIA_SIP_PE_SOURCE", "manual")
+    assert sip.load_pe_map() == {}

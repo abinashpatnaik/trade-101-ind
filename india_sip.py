@@ -11,8 +11,9 @@ Standalone service, deliberately separate from the trading bots:
 - Idempotency: one executed run per calendar month (state file).
 - Valuation guardrail: a name is skipped that month if its P/E exceeds
   INDIA_SIP_PE_CEILING_MULT (default 1.5x) its entry-zone P/E.
-  P/E source is explicit: INDIA_SIP_PE_JSON env ({"HDFCBANK": 16.9, ...})
-  or INDIA_SIP_PE_FILE (JSON file). If the guardrail is on (default) and
+  P/E source: INDIA_SIP_PE_JSON env ({"HDFCBANK": 16.9, ...}), else
+  INDIA_SIP_PE_FILE (JSON file), else Yahoo trailing P/E via yfinance
+  (INDIA_SIP_PE_SOURCE=manual turns Yahoo off). If the guardrail is on and
   a name's P/E is unavailable, that name is skipped (fail-safe).
   Set INDIA_SIP_PE_GUARDRAIL=off to disable consciously.
 - Credentials via env only (SHOONYA_*), never logged.
@@ -46,11 +47,12 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 log = logging.getLogger("india_sip")
 
+IST = timezone(timedelta(hours=5, minutes=30))
 HARD_MONTHLY_CAP = 10_000.0  # Rs; env can lower, never raise
 
 # name -> (Noren tradingsymbol, target weight, entry-zone P/E from screen)
@@ -113,8 +115,29 @@ def monthly_budget() -> float:
     return max(0.0, min(raw, HARD_MONTHLY_CAP))
 
 
+def fetch_pe_yahoo() -> dict:
+    """Trailing P/E per basket name from Yahoo (yfinance, SYMBOL.NS).
+    Names Yahoo can't price are left out, so the guardrail skips them."""
+    try:
+        import yfinance as yf
+    except ImportError:
+        log.warning("yfinance not installed; no automatic P/E")
+        return {}
+    out = {}
+    for sym in BASKET:
+        try:
+            pe = yf.Ticker(f"{sym}.NS").info.get("trailingPE")
+        except Exception as e:  # network/format errors: skip the name
+            log.warning("Yahoo P/E failed for %s: %s", sym, e)
+            continue
+        if isinstance(pe, (int, float)) and pe > 0:
+            out[sym] = float(pe)
+    return out
+
+
 def load_pe_map() -> dict:
-    """Explicit P/E source: env JSON or JSON file. {} if unavailable."""
+    """P/E source, in order: INDIA_SIP_PE_JSON, INDIA_SIP_PE_FILE, then
+    Yahoo (unless INDIA_SIP_PE_SOURCE=manual). {} if all unavailable."""
     raw = os.environ.get("INDIA_SIP_PE_JSON")
     if raw:
         try:
@@ -129,7 +152,18 @@ def load_pe_map() -> dict:
             return {k.upper(): float(v) for k, v in data.items()}
         except (ValueError, AttributeError, OSError):
             log.warning("P/E file unparseable; treating P/E as unavailable")
-    return {}
+            return {}
+    if os.environ.get("INDIA_SIP_PE_SOURCE", "yahoo").lower() == "manual":
+        return {}
+    return fetch_pe_yahoo()
+
+
+def market_open(now: datetime) -> bool:
+    """NSE regular session, Mon-Fri 09:15-15:30 IST. Exchange holidays
+    aren't listed: orders on one are rejected and the month is freed."""
+    ist = now.astimezone(IST)
+    hm = (ist.hour, ist.minute)
+    return ist.weekday() < 5 and (9, 15) <= hm < (15, 30)
 
 
 def guardrail_skips(pe_map: dict) -> dict:
@@ -466,11 +500,19 @@ def run(mode: str, month: str, client, state_path: Path,
               "residual_cash": round(plan.residual_cash, 2),
               "orders": [vars(o) | {"value": round(o.value, 2)} for o in plan.orders],
               "skipped": plan.skipped}
+    if not pe_map and env_bool("INDIA_SIP_PE_GUARDRAIL", default=True):
+        report["warning"] = ("No P/E data: the valuation guardrail skipped "
+                             "every name. Set INDIA_SIP_PE_JSON or check "
+                             "Yahoo access.")
 
     approved = (os.environ.get("INDIA_SIP_APPROVED_MONTH") == month
                 or env_bool("INDIA_SIP_AUTO"))
     if mode != "execute" or not approved:
         report["status"] = "planned-not-approved"
+        return report
+
+    if not market_open(now):
+        report["status"] = "market-closed-refused"
         return report
 
     state = load_state(state_path)
