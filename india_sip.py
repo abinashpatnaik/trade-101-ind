@@ -408,7 +408,8 @@ class ShoonyaClient:
             raise RuntimeError(f"GenAcsTok returned no token: {resp.get('emsg', resp)}")
 
     def holdings(self) -> dict:
-        resp = self._post("Holdings", {"actid": self.actid})
+        resp = self._post("Holdings",
+                          {"actid": self.actid, "prd": "C"})
         out = {}
         rows = resp if isinstance(resp, list) else resp.get("holdings", [])
         def n(row, key):
