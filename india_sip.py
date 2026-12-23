@@ -56,15 +56,18 @@ IST = timezone(timedelta(hours=5, minutes=30))
 HARD_MONTHLY_CAP = 10_000.0  # Rs; env can lower, never raise
 
 # name -> (Noren tradingsymbol, target weight, entry-zone P/E from screen)
+# Core 8-name basket scaled to 75% + 25% Nifty Midcap 150 ETF satellite
+# (approved 2026-12-23; index 10Y TRI ~17.7%/yr, P/E 27.8 at entry).
 BASKET = {
-    "HDFCBANK": ("HDFCBANK-EQ", 0.15, 16.9),
-    "AXISBANK": ("AXISBANK-EQ", 0.10, 14.6),
-    "SHRIRAMFIN": ("SHRIRAMFIN-EQ", 0.075, 16.5),
-    "ICICIBANK": ("ICICIBANK-EQ", 0.075, 19.9),
-    "INFY": ("INFY-EQ", 0.20, 14.1),
-    "TCS": ("TCS-EQ", 0.15, 16.8),
-    "ITC": ("ITC-EQ", 0.15, 20.2),
-    "HINDUNILVR": ("HINDUNILVR-EQ", 0.10, 45.7),
+    "HDFCBANK": ("HDFCBANK-EQ", 0.1125, 16.9),
+    "AXISBANK": ("AXISBANK-EQ", 0.075, 14.6),
+    "SHRIRAMFIN": ("SHRIRAMFIN-EQ", 0.05625, 16.5),
+    "ICICIBANK": ("ICICIBANK-EQ", 0.05625, 19.9),
+    "INFY": ("INFY-EQ", 0.15, 14.1),
+    "TCS": ("TCS-EQ", 0.1125, 16.8),
+    "ITC": ("ITC-EQ", 0.1125, 20.2),
+    "HINDUNILVR": ("HINDUNILVR-EQ", 0.075, 45.7),
+    "MID150BEES": ("MID150BEES-EQ", 0.25, 27.8),
 }
 WHITELIST = frozenset(BASKET)
 assert abs(sum(w for _, w, _ in BASKET.values()) - 1.0) < 1e-9

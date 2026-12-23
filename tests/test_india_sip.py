@@ -46,7 +46,7 @@ def clean_env(monkeypatch):
 
 
 def test_basket_weights_and_whitelist():
-    assert len(sip.WHITELIST) == 8
+    assert len(sip.WHITELIST) == 9
     assert abs(sum(w for _, w, _ in sip.BASKET.values()) - 1) < 1e-9
     assert all(t.endswith("-EQ") for t, _, _ in sip.BASKET.values())
 
