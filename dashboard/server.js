@@ -484,7 +484,7 @@ function readLocalPositions() {
     if (fs.existsSync(dataPath)) {
       const data = fs.readFileSync(dataPath, "utf8");
       const positions = JSON.parse(data);
-      return Object.entries(positions).map(([symbol, pos]) => ({
+      const rows = Object.entries(positions).map(([symbol, pos]) => ({
         account: pos.account || "SIMULATED",
         symbol: symbol,
         position: pos.quantity,
@@ -494,6 +494,33 @@ function readLocalPositions() {
         unrealizedPnl: pos.market_value - (pos.quantity * pos.avg_cost),
         conid: pos.conid || 0
       }));
+      // Calendar-flow holding lives in flow_state, not local_positions;
+      // surface it in live trades too (missing TLT, 2026-12-23).
+      try {
+        const flowPath = path.join(__dirname, "..", "data",
+          `flow_state_${MARKET_TYPE}.json`);
+        if (fs.existsSync(flowPath)) {
+          const flow = JSON.parse(fs.readFileSync(flowPath, "utf8"));
+          const qty = flow.holding_qty || 0;
+          const symbol = process.env.FLOW_SYMBOL || "TLT";
+          if (qty > 0 && !rows.some((r) => r.symbol === symbol)) {
+            const avg = flow.entry_avg_cost || 0;
+            rows.push({
+              account: "FLOW",
+              symbol,
+              position: qty,
+              mktPrice: avg,
+              avgPrice: avg,
+              mktValue: qty * avg,
+              unrealizedPnl: 0,
+              conid: 0,
+            });
+          }
+        }
+      } catch (err) {
+        console.error("Error reading flow state:", err.message);
+      }
+      return rows;
     }
   } catch (err) {
     console.error("Error reading local positions:", err);
