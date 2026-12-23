@@ -40,6 +40,7 @@ services:
   # =========================================================================
 
   agent-in:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     <<: *agent-base
     container_name: in-trading-agent
     command: ["python", "-m", "agents.trader"]
@@ -124,6 +125,7 @@ services:
       - PYRAMID_ENABLED=${PYRAMID_ENABLED:-true}
 
   orchestrator-in:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     <<: *agent-base
     container_name: in-orchestrator
     command: ["python", "-m", "agents.orchestrator"]
@@ -144,6 +146,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
 
   scanner-in:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     <<: *agent-base
     container_name: in-scanner
     command: ["python", "-m", "agents.scanner"]
@@ -163,6 +166,7 @@ services:
       - AI_PRIMARY_DRIVER=${AI_PRIMARY_DRIVER:-true}
 
   vetting-in:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     <<: *agent-base
     container_name: in-vetting
     command: ["python", "-m", "agents.vetting"]
@@ -177,6 +181,7 @@ services:
       - AI_PRIMARY_DRIVER=${AI_PRIMARY_DRIVER:-true}
 
   strategy-in:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     <<: *agent-base
     container_name: in-strategy
     command: ["python", "-m", "agents.strategy"]
@@ -187,6 +192,7 @@ services:
       - TZ=Asia/Kolkata
 
   trainer-in:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     <<: *agent-base
     container_name: in-trainer
     command: ["python", "-m", "agents.trainer"]
@@ -471,6 +477,7 @@ services:
   # cash and shares in ./data/in_growth_reserved.json, which agent-in honours.
   # Starts in simulation; real orders need IN_TRADING_MODE=live.
   in-growth-bot:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     build:
       context: ./in_growth_bot
       dockerfile: Dockerfile
@@ -535,6 +542,7 @@ services:
     restart: unless-stopped
 
   dashboard-in:
+    profiles: ["india"]  # disabled 2026-12-23: IN bot stopped, deploys skip it
     build:
       context: ./dashboard
       dockerfile: Dockerfile
