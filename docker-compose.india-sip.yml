@@ -36,6 +36,10 @@ services:
       - INDIA_SIP_PE_JSON=${INDIA_SIP_PE_JSON:-}
       - INDIA_SIP_PE_SOURCE=${INDIA_SIP_PE_SOURCE:-yahoo}
       - INDIA_SIP_STATE=/app/data/india_sip_state.json
+      # IPO listing-day sell (india_ipo_sell, docs/india-ipo.md).
+      - INDIA_IPO_KILL=${INDIA_IPO_KILL:-false}
+      - INDIA_IPO_SELL_APPROVED=${INDIA_IPO_SELL_APPROVED:-}
+      - INDIA_IPO_STATE=/app/data/india_ipo_state.json
     volumes:
       - ./:/app
       - ./data:/app/data
