@@ -457,10 +457,14 @@ class ShoonyaClient:
     def place_buy(self, order: PlannedOrder, month: str) -> dict:
         assert order.symbol in WHITELIST, f"non-whitelist symbol {order.symbol}"
         assert order.quantity > 0
+        # Shoonya API rejects market orders (ALGO_CHK, live 2026-12-24):
+        # marketable limit 0.5% above plan LTP, rounded up to 5p tick.
+        import math
+        limit = math.ceil(order.price * 1.005 / 0.05) * 0.05
         return self._post("PlaceOrder", {
             "actid": self.actid, "exch": "NSE", "tsym": order.tradingsymbol,
-            "qty": str(order.quantity), "prc": "0", "prd": "C",  # CNC delivery
-            "trantype": "B", "prctyp": "MKT", "ret": "DAY",
+            "qty": str(order.quantity), "prc": f"{limit:.2f}", "prd": "C",
+            "trantype": "B", "prctyp": "LMT", "ret": "DAY",
             "remarks": f"india-sip-{month}-{order.symbol}",
         })
 
