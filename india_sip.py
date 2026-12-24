@@ -540,7 +540,8 @@ def run(mode: str, month: str, client, state_path: Path,
         resp = client.place_buy(order, month)
         results.append({"symbol": order.symbol, "qty": order.quantity,
                         "orderno": resp.get("norenordno"),
-                        "stat": resp.get("stat")})
+                        "stat": resp.get("stat"),
+                        "emsg": resp.get("emsg")})
         save_state(state_path, state)
     ok = [r for r in results if r["stat"] == "Ok"]
     if not ok:
