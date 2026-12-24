@@ -460,7 +460,7 @@ class ShoonyaClient:
         # Shoonya API rejects market orders (ALGO_CHK, live 2026-12-24):
         # marketable limit 0.5% above plan LTP, rounded up to 5p tick.
         import math
-        limit = math.ceil(order.price * 1.005 / 0.05) * 0.05
+        limit = math.ceil(order.price * 1.005 / 0.10) * 0.10  # TCS tick is 0.10
         return self._post("PlaceOrder", {
             "actid": self.actid, "exch": "NSE", "tsym": order.tradingsymbol,
             "qty": str(order.quantity), "prc": f"{limit:.2f}", "prd": "C",
